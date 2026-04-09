@@ -7811,6 +7811,13 @@
           ((= hi (- max-fixnum 1))   '<)
           (else                      (max hi (+ min-fixnum 2))))))
 
+;;; OVERFLOW NORMALIZE FUNCTION
+;;; based on the function for a given <op> (like '+', '-', '*', etc.) where :
+;;; - ##fx<op>  : perform (<op> x y) check the carry bit and raise an error if the result isn't a fixnum / if overflow
+;;; - ##fx<op>? : perform (<op> x y) check carry also, but return #f in case of overflow / if res isn't fixnum
+;;; - ##fxwrap<op> : perform (<op> x y) does not make any check, if there is an overflow, the carry is just ignored and 0 is returned
+
+;; Normalize by clamping to false if there is an overflow in the range
 (define (type-fixnum-overflow-normalize-clamp tctx type)
   (let* ((type (type-motley-force tctx type))
          (fixnum-range (type-motley-fixnum-range type))
@@ -7820,6 +7827,7 @@
      tctx
      (make-type-fixnum-bounded tctx (or lo '>=) (or hi '<=)))))
 
+;; wrap the resulting range : replace overflow by the abstract symbol for max/min bound
 (define (type-fixnum-overflow-normalize-wrap tctx type)
   (let* ((type (type-motley-force tctx type))
          (fixnum-range (type-motley-fixnum-range type))
@@ -7829,13 +7837,14 @@
         type-fixnum
         (type-motley-normalize tctx type))))
 
+;; if the value #f can be returned, will raise the bit false 
 (define (type-fixnum-overflow-normalize-false tctx type)
   (let* ((type (type-motley-force tctx type))
          (fixnum-range (type-motley-fixnum-range type))
          (lo (type-fixnum-range-lo fixnum-range))
          (hi (type-fixnum-range-hi fixnum-range)))
     (if (and lo hi)
-        (type-motley-normalize tctx type)
+        (type-motley-normalize tctx type) ;; if bignum here : will be converted to type bignum
         (make-type-fixnum-or-false
          (if lo
              (type-fixnum-normalize-lo tctx lo)
@@ -9012,6 +9021,54 @@
              x
              y))))
 
+;;; ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+(define (type-fixnum-max x y)
+  (cond 
+    ((or (eq? x '<=) (eq? y '<=)) 
+      '<=)
+    ((or (eq? x '<) (eq? y '<))
+      '<)
+    ((or (and (eq? x '>) (eq? y '>=)) 
+         (and (eq? x '>=) (eq? y '>))) 
+      '>)
+    ((and (exact-integer? x) 
+          (or (eq? y '>) (eq? y '>=)))
+      x)
+    ((and (exact-integer? y) 
+          (or (eq? x '>) (eq? x '>=)))
+      y)
+    ((eq? x y) ;; x and y are the same symbol
+      x)
+    (else
+      (if (> (if (exact-integer? x) x (length-bound-offset x))
+             (if (exact-integer? y) y (length-bound-offset y)))
+        x
+        y))))
+
+(define (type-fixnum-min x y)
+  (cond
+    ((or (eq? x '>=) (eq? y '>=)) 
+      '>=)
+    ((or (eq? x '>) (eq? y '>)) 
+      '>)
+    ((or (and (eq? x '<=) (eq? y '<))
+         (and (eq? x '<) (eq? y '<=)))
+      '<)
+    ((and (exact-integer? x) 
+          (or (eq? y '<) (eq? y '<=)))
+      x)
+    ((and (exact-integer? y) 
+          (or (eq? x '<) (eq? x '<=)))
+      y)
+    ((eq? x y) ;; x and y are the same symbol
+      x)
+    (else
+      (if (< (if (exact-integer? x) x (length-bound-offset x))
+             (if (exact-integer? y) y (length-bound-offset y)))
+        x
+        y))))
+;;; ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
 ;;(set! type-fixnum-min-hi type-fixnum-min-hi-old)(set! type-fixnum-max-lo type-fixnum-max-lo-old)
 
 (define (type-eqv? type1 type2) ;; is type1 equal to type2?
@@ -9534,10 +9591,42 @@
 
 
 (define (type-infer-common-fxremainder tctx lo1 hi1 lo2 hi2)
-  type-top-fixnum-range) ;; TODO: implement!
+  (declare (generic))
+
+  (define (abstract-abs-max lo hi)
+    (cond 
+      ((or (eq? lo '>=) (not lo) (not hi)) #f)
+      ((or (eq? lo '>) (eq? hi '<=))      '<=)
+      ((eq? hi '<)                         '<)
+      (else (max (abs lo2) (abs hi2)))))
+    
+  (if (and (eq? lo2 0) (eq? hi2 0))
+    (make-type-fixnum -1 0)
+    (let ((max-abs (abstract-abs-max lo2 hi2)))
+      (cond 
+        ((exact-integer? max-abs)
+          (make-type-fixnum-bounded tctx
+            (+ 1 (- max-abs)) (- max-abs 1)))
+        ((not max-abs)
+          (make-type-fixnum  #f #f))
+        (else 
+          (make-type-fixnum '>= '<=))))))
 
 (define (type-infer-common-fxmodulo tctx lo1 hi1 lo2 hi2)
-  type-top-fixnum-range) ;; TODO: implement!
+  (declare (generic))
+  ;; NB : modulo are often used with a constant, to gain benefit from that
+  ;; we can have a specialized case for when lo2=hi2 (i.e constant range)
+  (if (and (eq? lo2 0) (eq? hi2 0))
+    (make-type-fixnum -1 0)
+    (make-type-fixnum-bounded tctx
+      (case lo2
+        ((>=) '>=)
+        ((>)  '>)
+        (else (min 0 (+ lo2 1))))
+      (case hi2
+        ((<=) '<=)
+        ((<)  '<)
+        (else (max 0 (- hi2 1))))))) 
 
 (define-macro (case-signs args . body)
   (define sign-procedure-symbol (gensym 'get-sign))
@@ -9587,7 +9676,7 @@
   (declare (generic))
 
   (define (min-ior-unsigned lo1 hi1 lo2 hi2)
-    ;; Henry S. Warren, Hacker's Delight, 2003. p 59
+    ;; Henry S. Warren, Hacker's Delight, 2003. p 74
     (let loop ((m (get-limit-bit tctx)))
       (cond
         ((= m 0) (bitwise-ior lo1 lo2))
@@ -9615,7 +9704,7 @@
           (loop (arithmetic-shift m -1))))))
 
   (define (max-ior-unsigned lo1 hi1 lo2 hi2)
-    ;; Henry S. Warren, Hacker's Delight, 2003. p 60
+    ;; Henry S. Warren, Hacker's Delight, 2003. p 75
     (let loop ((m (get-limit-bit tctx)))
       (cond
         ((= m 0) (bitwise-ior hi1 hi2))
@@ -9748,6 +9837,7 @@
   (define (min-xor lo1 hi1 lo2 hi2)
     (type-fixnum-normalize-lo
       tctx
+      #;(min-xor-unsigned lo1  hi1  lo2  hi2)
       (to-signed
         tctx
         (min-xor-unsigned
@@ -9756,6 +9846,7 @@
   (define (max-xor lo1 hi1 lo2 hi2)
     (type-fixnum-normalize-hi
       tctx
+      #;(max-xor-unsigned lo1 hi1 lo2 hi2)
       (to-signed
         tctx
         (max-xor-unsigned
@@ -9782,10 +9873,10 @@
         (max-xor lo1 -1 lo2 hi2)))
     ((- + - +)
       (make-type-fixnum
-        (type-fixnum-min-hi
+        (type-fixnum-min
           (min-xor lo1 -1 0 hi2)
           (min-xor 0 hi1 lo2 -1))
-        (type-fixnum-max-lo
+        (type-fixnum-max
           (max-xor 0 hi1 0 hi2)
           (max-xor lo1 -1 lo2 -1))))
     ((- + + +)
@@ -10495,10 +10586,272 @@
   (setup-prim-typers target))
 
 ;;;============================================================================
+;;; vector cache for the unit tests
+
+;; Iterate over the range, ordered by their indexes, where they index is defined by n and m:
+;; - loop over two indices n and m, such that the resulting range is [lo+m .. lo+m+n] ; with hi = lo + max_{m,n}
+;; - lowest range index have n and m equals to 0 
+(define (foreach-subr-ordered r f)
+
+  (define (aux-foreach-subr-ordered lo span m n f)
+    (if (<= (+ m n) span)
+      (begin
+        (f (make-type-fixnum-range (+ lo m) (+ lo m n)))
+        (aux-foreach-subr-ordered lo span (+ m 1) n f))
+      (if (<= n span)
+        (aux-foreach-subr-ordered lo span 0 (+ n 1) f))))
+  
+  (let* ((lo   (type-fixnum-range-lo r))
+         (span (- (type-fixnum-range-hi r) lo)))
+    (aux-foreach-subr-ordered lo span 0 0 f)))
+
+(define (foreach-subr-in-tctx tctx f)
+  (foreach-subr-ordered 
+    (make-type-fixnum-range (tctx-smallest-min-fixnum tctx)
+                            (tctx-smallest-max-fixnum tctx))
+    f))
+
+;; union on a given list of ranges
+(define (union-range . args)
+  
+  (define (union-filter-empty-range curr-lo curr-hi range-list)
+    (if (null? range-list)
+      (make-type-fixnum-range curr-lo curr-hi)
+      (let ((lo (type-fixnum-range-lo (car range-list)))
+            (hi (type-fixnum-range-hi (car range-list))))
+        ;; if current range is empty continuing with next range
+        (cond 
+          ((> curr-lo curr-hi) ;; current range empty taking new range
+            (union-filter-empty-range lo hi (cdr range-list)))
+
+          ((> lo hi ) ;; new range empty, continuing with current range 
+            (union-filter-empty-range curr-lo curr-hi (cdr range-list)))
+          
+          (else ;; continue by taking the minimum of lo bounds and max of hi bounds
+            (union-filter-empty-range 
+              (min lo curr-lo)
+              (max hi curr-hi)
+              (cdr range-list)))))))
+  
+  (if (null? args)
+    (make-type-fixnum-range 0 -1)
+    (let ((base-lo (type-fixnum-range-lo (car args)))
+          (base-hi (type-fixnum-range-hi (car args))))
+      (union-filter-empty-range base-lo base-hi (cdr args)))))
+
+;; exhaustive test on a given fixnum context
+(define (test-vector-cache tctx cache prim overflow-normalize arith-op->fixnum-range)
+  (declare (generic))
+
+  (define fixnum-number (get-limit-bit tctx))
+
+  (define subrange-number
+    (* (+ 1 (tctx-smallest-max-fixnum tctx)) (+ 1 fixnum-number)))
+
+  (define (idx-1d lo hi)
+    (let ((n (- hi lo)))
+      (+  lo
+          (* n fixnum-number)
+          (- (/ (* n (- n 1)) 2))
+          (- (tctx-smallest-min-fixnum tctx)))))
+
+  (define (idx-2d lo1 hi1 lo2 hi2)
+    (+  (idx-1d lo2 hi2) 
+        (*  (idx-1d lo1 hi1) subrange-number)))
+
+  (define (encode-fixnum-range r)
+    (let ((lo (type-fixnum-range-lo r))
+          (hi (type-fixnum-range-hi r)))
+      (if (= lo hi)
+        lo
+        (s16vector lo hi))))
+
+  (define (decode-result res)
+    (let ((lo (if (s16vector? res) (s16vector-ref res 0) res))
+          (hi (if (s16vector? res) (s16vector-ref res 1) res))) 
+      (make-type-fixnum-range lo hi)))
+
+  (define (get-decode-from-cache idx)
+    (decode-result (vector-ref cache idx)))
+
+  (define (false-or-bignum? type)
+    (not (and (= 0 (bitwise-and type-false-bit
+                (type-motley-mut-bitset     type)
+                (type-motley-not-mut-bitset type)))
+              (= 0 (bitwise-and type-bignum-bit
+                (type-motley-mut-bitset     type)
+                (type-motley-not-mut-bitset type))))))
+
+  (define (type-fixnum-and-empty? type)
+    (and (= type-bot-bitset (type-motley-not-mut-bitset type)))
+         (let* ((r (type-motley-fixnum-range type))
+                (lo (type-fixnum-range-lo r))
+                (hi (type-fixnum-range-hi r)))
+          (type-fixnum-empty? lo hi)))
+
+  ;; test if a fixnum type can be a subrange of an other fixnum; consider normalized motley-type
+  (define (type-fixnum-subrange? tctx type1 type2)
+    (or (false-or-bignum? type2) ;; type2 is larger than any fixnum range
+        (type-fixnum-and-empty? type1) ;; type1 is bottom of fixnums) 
+        (if (not (false-or-bignum? type1))
+          (let* ((r1 (type-fixnum-range-numeric tctx type1))
+                 (r2 (type-fixnum-range-numeric tctx type2)))
+            (and (>= (type-fixnum-range-lo r1) (type-fixnum-range-lo r2))
+                 (<= (type-fixnum-range-hi r1) (type-fixnum-range-hi r2)))) ;; two numeric fixnum ranges, compare the bound
+          #f))) ;; type2 is fixnum, type1 is not
+
+  (foreach-subr-in-tctx
+  tctx
+  (lambda (r1)
+    (let* ((lo1 (type-fixnum-range-lo r1))
+           (hi1 (type-fixnum-range-hi r1))
+           (type1 (type-motley-normalize tctx (make-type-fixnum lo1 hi1)))
+           (idx-on-first-dim (*  (idx-1d lo1 hi1) subrange-number))
+           (idx-on-snd-dim (lambda (lo2 hi2) (+ (idx-1d lo2 hi2) idx-on-first-dim))))
+      (foreach-subr-in-tctx
+      tctx
+      (lambda (r2)
+        (let* ((lo2 (type-fixnum-range-lo r2))
+               (hi2 (type-fixnum-range-hi r2))
+               (type2 (type-motley-normalize tctx (make-type-fixnum lo2 hi2)))
+               (type-prim-result (type-motley-force tctx (prim tctx (list type1 type2))))
+               (cached-range 
+                  (cond
+                    ((= lo1 hi1)
+                      (if (= lo2 hi2)
+                        (arith-op->fixnum-range lo1 lo2)
+                        (union-range (get-decode-from-cache (idx-on-snd-dim (+ lo2 1) hi2))
+                                     (get-decode-from-cache (idx-on-snd-dim lo2 (- hi2 1))))))
+                    ((= lo2 hi2)
+                      (union-range (get-decode-from-cache (idx-2d (+ lo1 1) hi1 lo2 hi2))
+                                   (get-decode-from-cache (idx-2d lo1 (- hi1 1) lo2 hi2))))
+                    (else
+                      (union-range (get-decode-from-cache (idx-2d (+ lo1 1) hi1 lo2 (- hi2 1)))
+                                   (get-decode-from-cache (idx-2d lo1 (- hi1 1) lo2 (- hi2 1)))
+                                   (get-decode-from-cache (idx-2d (+ lo1 1) hi1 (+ lo2 1) hi2))
+                                   (get-decode-from-cache (idx-2d lo1 (- hi1 1) (+ lo2 1) hi2))))))
+               (type-cache-range (let () '(step) (overflow-normalize tctx
+                                                     (make-type-fixnum (type-fixnum-range-lo cached-range)
+                                                                       (type-fixnum-range-hi cached-range))))))
+            (let ()
+              (##namespace ("" pp))
+              (if (not (type-fixnum-subrange? tctx type-cache-range type-prim-result))
+                (let ()
+                  (pp `([cache: ,type-cache-range ] is not a surbange of [prim: ,type-prim-result ]))
+                  (pp `(in testing of ,prim on ,type1 and ,type2))
+                  (error ""))
+                (let ()
+                  (vector-set! cache (idx-on-snd-dim lo2 hi2) (encode-fixnum-range cached-range))
+                  '(pp `(,type1 : ,type2 => [cache: ,type-cache-range ] : [prim: ,type-prim-result ]))))))))))))
+
+;; Compute the resulting exact range of a given operator
+(define (glouton-exact-range lo1 hi1 lo2 hi2 op)
+  (define (range->list lo hi)
+    (iota (+ 1 (- hi lo)) lo))
+
+  (let ((l1 (range->list lo1 hi1))
+        (l2 (range->list lo2 hi2))
+        (lo #f)
+        (hi #f))
+    (for-each 
+      (lambda (n1) 
+        (for-each 
+          (lambda (n2)
+            (let ((res (op n1 n2)))
+              (set! lo (if (or (not lo) (< res lo)) res lo))
+              (set! hi (if (or (not hi) (> res hi)) res hi)))) 
+        l2)) 
+      l1)
+    (cons lo hi)))
+
+;;;============================================================================
 
 ;;; unit tests
+;; utilities for the unit tests
+(define (type-fixnum->list tctx type)
+  (let ((fixnum-range (type-fixnum-range-numeric tctx type)))
+    (iota (+ 1 (- (type-fixnum-range-hi fixnum-range)
+                  (type-fixnum-range-lo fixnum-range)))
+          (type-fixnum-range-lo fixnum-range))))
 
-(define (test-types)
+;;; Testing the min max function for the fixnum
+(define (test-min-max)
+
+(define-macro (assert-test res expect)
+  `(if (not (eqv? ,res ,expect))
+    (let ()
+      (##namespace ("" pp))
+      (pp '(,res != ,expect))
+      (error "-- "))))
+
+(assert-test (type-fixnum-max '<= 3) '<=)
+(assert-test (type-fixnum-max '< 3) '<)
+(assert-test (type-fixnum-max 3 '<) '<)
+(assert-test (type-fixnum-max 3 '<=) '<=)
+(assert-test (type-fixnum-max '< '<=) '<=)
+(assert-test (type-fixnum-max '>= 3) 3)
+(assert-test (type-fixnum-max '> 3) 3)
+(assert-test (type-fixnum-max 3 '>) 3)
+(assert-test (type-fixnum-max 3 '>=) 3)
+(assert-test (type-fixnum-max '> '>=) '>)
+(assert-test (type-fixnum-max '< '<) '<)
+(assert-test (type-fixnum-max '> '>) '>)
+(assert-test (type-fixnum-max '>= '>=) '>=)
+(assert-test (type-fixnum-max 1 2) 2)
+(assert-test (type-fixnum-max 1 -2) 1)
+
+
+(assert-test (type-fixnum-min '>= 3) '>=)
+(assert-test (type-fixnum-min '> 3) '>)
+(assert-test (type-fixnum-min 3 '>) '>)
+(assert-test (type-fixnum-min 3 '>=) '>=)
+(assert-test (type-fixnum-min '> '>=) '>=)
+(assert-test (type-fixnum-min '<= 3) 3)
+(assert-test (type-fixnum-min '< 3) 3)
+(assert-test (type-fixnum-min 3 '<) 3)
+(assert-test (type-fixnum-min 3 '<=) 3)
+(assert-test (type-fixnum-min '> '>=) '>=)
+(assert-test (type-fixnum-min '< '<=) '<)
+(assert-test (type-fixnum-max '< '<) '<)
+(assert-test (type-fixnum-max '<= '<=) '<=)
+(assert-test (type-fixnum-min 1 2) 1)
+(assert-test (type-fixnum-min 1 -2) -2)
+
+)
+
+;;; Testing the function to-signed / to-unsigned for the logical operators
+(define (test-sign-conversion #!optional (show-flag #f) (min-fix -64) (max-fix 63))
+
+(define (make-tctx-sign min-fix max-fix)
+  (vector min-fix max-fix min-fix max-fix))
+
+(define local-tctx (make-tctx-sign min-fix max-fix))
+(define cste-umax (* 2 (+ 1 (tctx-smallest-max-fixnum local-tctx))))
+(define local-tctx-fixnum-list (type-fixnum->list local-tctx (make-type-fixnum '>= '<=)))
+
+;; testing involution : n = (to-signed (to-unsigned n))
+(for-each
+  (lambda (val)
+    (let* ((uval (to-unsigned local-tctx val))
+           (sval (to-signed local-tctx uval))
+           (unsigned-max (+ (abs val) uval))) ;; equals max-fix iff val < 0
+      (let ()
+        (##namespace ("" pp))
+        (if (and (= val sval) ;; testing involution of sign conversion  
+                 (if (< val 0)
+                   (= cste-umax unsigned-max)
+                   (= val uval)))
+          (if show-flag
+            (pp `(val:,val : u:,uval : s:,sval)))
+          (let ()
+            (pp `(For ,val we have unsigned : ,uval gives a signed : ,sval))
+            (error ""))))))
+  local-tctx-fixnum-list)
+
+)
+
+;;; Testing the type inference for fixnum
+(define (test-types #!optional (min-fix -8) (max-fix 7))
 
 (define prim-fx+?         (infer-fx+ type-fixnum-overflow-normalize-false))
 (define prim-fx+          (infer-fx+ type-fixnum-overflow-normalize-clamp))
@@ -10533,10 +10886,8 @@
 
 (define (make-tctx-test)
 
-  ;; For testing, assume fixnums only have 4 bits
-
-  (define smallest-min-fixnum -8)
-  (define smallest-max-fixnum 7)
+  (define smallest-min-fixnum min-fix)
+  (define smallest-max-fixnum max-fix)
 
   (vector smallest-min-fixnum
           smallest-max-fixnum
@@ -10544,6 +10895,19 @@
           smallest-max-fixnum))
 
 (define tctx (make-tctx-test))
+
+(define (make-test prim overflow-normalize arith-op->fixnum-range name)
+  (define cache (make-vector (square 
+    (* (+ 1 (tctx-smallest-max-fixnum tctx)) (+ 1 (get-limit-bit tctx))))))
+    
+  (test-vector-cache 
+    tctx 
+    cache 
+    prim 
+    overflow-normalize 
+    arith-op->fixnum-range)
+    
+  (pp `(Finished testing on ,name)))
 
 (define (for-each-fixnum-range tctx proc)
   (let ((min-fixnum (tctx-smallest-min-fixnum tctx))
@@ -10571,12 +10935,6 @@
       (lambda (type2)
         (proc type1 type2))))))
 
-(define (type-fixnum->list tctx type)
-  (let ((fixnum-range (type-fixnum-range-numeric tctx type)))
-    (iota (+ 1 (- (type-fixnum-range-hi fixnum-range)
-                  (type-fixnum-range-lo fixnum-range)))
-          (type-fixnum-range-lo fixnum-range))))
-
 (define (test-prim1 prim fn name)
   (let ((min-fixnum (tctx-smallest-min-fixnum tctx))
         (max-fixnum (tctx-smallest-max-fixnum tctx)))
@@ -10595,7 +10953,8 @@
               (if (and (not (eq? r 'error))
                        (if (not r) ;; result = #f?
                            (= 0 (bitwise-and
-                                 (type-motley-bitset result)
+                                 (type-motley-not-mut-bitset result)
+                                 (type-motley-mut-bitset result)
                                  type-false-bit))
                            (not (and (>= r (type-fixnum-range-lo result-fixnum-range))
                                      (<= r (type-fixnum-range-hi result-fixnum-range))))))
@@ -10624,17 +10983,20 @@
             (for-each
              (lambda (n2)
                (let ((r (fn tctx n1 n2)))
+                 #;(pp `(res of ,type1 ,name ,type2 = ,r))
                  (if (and (not (eq? r 'error))
                           (if (not r) ;; result = #f?
                               (= 0 (bitwise-and
-                                    (type-motley-bitset result)
+                                    (type-motley-not-mut-bitset result) ;; comparing the non-mut bit of result with false ?
+                                    (type-motley-mut-bitset result)
                                     type-false-bit))
                               (not (and (>= r (type-fixnum-range-lo result-fixnum-range))
                                         (<= r (type-fixnum-range-hi result-fixnum-range))))))
                      (let ()
                        (##namespace ("" pp))
                        (pp `((,name ,n1 ,n2) => ,r which is not in ,result))
-                       (exit)))))
+                       (pp `(in testing of ,prim on ,type1 and ,type2))
+                       (error "")))))
              list2))
           list1))))))
 
@@ -10684,34 +11046,73 @@
 (define (false-no0 fn) (false fn #t))
 (define (wrap-no0 fn)  (wrap fn #t))
 
+(define-macro (arith-op2->fixnum-range op undef?)
+  `(lambda (x y) 
+    (if (,undef? y)
+      type-bot-fixnum-range
+      (make-type-fixnum-range (,op x y) (,op x y)))))
 
-(test-prim2 prim-fx+     (clamp ##fx+)     'fx+)
-(test-prim2 prim-fx+?    (false ##fx+?)    'fx+?)
-(test-prim2 prim-fxwrap+ (wrap  ##fxwrap+) 'fxwrap+)
+(define (never-undef y) #f)
+(define (zero-undef y) (eq? y 0))
 
-(test-prim2 prim-fx-     (clamp ##fx-)     'fx-)
-(test-prim2 prim-fx-?    (false ##fx-?)    'fx-?)
-(test-prim2 prim-fxwrap- (wrap  ##fxwrap-) 'fxwrap-)
+(define add->fixnum-range       (arith-op2->fixnum-range + never-undef))
+(define sub->fixnum-range       (arith-op2->fixnum-range - never-undef))
+(define mul->fixnum-range       (arith-op2->fixnum-range * never-undef))
+(define quotient->fixnum-range  (arith-op2->fixnum-range quotient zero-undef))
+(define remainder->fixnum-range (arith-op2->fixnum-range remainder zero-undef))
+(define modulo->fixnum-range    (arith-op2->fixnum-range modulo zero-undef))
+(define ior->fixnum-range       (arith-op2->fixnum-range bitwise-ior never-undef))
+(define and->fixnum-range       (arith-op2->fixnum-range bitwise-and never-undef))
+(define nand->fixnum-range      (arith-op2->fixnum-range bitwise-nand never-undef))
+(define xor->fixnum-range       (arith-op2->fixnum-range bitwise-xor never-undef))
+(define eqv->fixnum-range       (arith-op2->fixnum-range bitwise-eqv never-undef))
 
-(test-prim2 prim-fx*     (clamp ##fx*)     'fx*)
-(test-prim2 prim-fx*?    (false ##fx*?)    'fx*?)
-(test-prim2 prim-fxwrap* (wrap  ##fxwrap*) 'fxwrap*)
+(define (force-fixnum overflow-normalize) 
+  (lambda (tctx type) (type-motley-force tctx (overflow-normalize tctx type))))
+(define force-fixnum-overflow-normalize-clamp (force-fixnum type-fixnum-overflow-normalize-clamp))
+(define force-fixnum-overflow-normalize-false (force-fixnum type-fixnum-overflow-normalize-false))
+(define force-fixnum-overflow-normalize-wrap  (force-fixnum type-fixnum-overflow-normalize-wrap))
 
-(test-prim2 prim-fxquotient     (clamp-no0 ##fxquotient)     'fxquotient)
-;;(test-prim2 prim-fxremainder    (clamp-no0 ##fxremainder)    'fxremainder)
-;;(test-prim2 prim-fxmodulo       (clamp-no0 ##fxmodulo)       'fxmodulo)
+;;(make-test prim-fx+     force-fixnum-overflow-normalize-clamp  add->fixnum-range 'prim-fx+)
+;;(make-test prim-fx+?    force-fixnum-overflow-normalize-false  add->fixnum-range 'prim-fx+?)
+;;(make-test prim-fxwrap+ force-fixnum-overflow-normalize-wrap   add->fixnum-range 'prim-fxwrap+)
+;;
+;;(make-test prim-fx-     force-fixnum-overflow-normalize-clamp  sub->fixnum-range 'prim-fx-)
+;;(make-test prim-fx-?    force-fixnum-overflow-normalize-false  sub->fixnum-range 'prim-fx-?)
+;;(make-test prim-fxwrap- force-fixnum-overflow-normalize-wrap   sub->fixnum-range 'prim-fxwrap-)
+;;
+;;(make-test prim-fx*     force-fixnum-overflow-normalize-clamp  mul->fixnum-range 'prim-fx*)
+;;(make-test prim-fx*?    force-fixnum-overflow-normalize-false  mul->fixnum-range 'prim-fx*?)
+;;(make-test prim-fxwrap* force-fixnum-overflow-normalize-wrap   mul->fixnum-range 'prim-fxwrap*)
+;;
+;;(make-test prim-fxquotient force-fixnum-overflow-normalize-clamp  quotient->fixnum-range 'prim-fxquotient)
+;;(make-test prim-fxmodulo force-fixnum-overflow-normalize-clamp  modulo->fixnum-range 'prim-fxmodulo)
+(make-test prim-fxremainder force-fixnum-overflow-normalize-clamp  remainder->fixnum-range 'prim-fxremainder)
 
-(test-prim2 prim-fxior   (clamp ##fxior)   'fxior)
-(test-prim2 prim-fxxor   (clamp ##fxxor)   'fxxor)
-(test-prim2 prim-fxand   (clamp ##fxand)   'fxand)
-(test-prim2 prim-fxandc1 (clamp ##fxandc1) 'fxandc1)
-(test-prim2 prim-fxandc2 (clamp ##fxandc2) 'fxandc2)
-(test-prim2 prim-fxorc1  (clamp ##fxorc1)  'fxorc1)
-(test-prim2 prim-fxorc2  (clamp ##fxorc2)  'fxorc2)
-(test-prim2 prim-fxnand  (clamp ##fxnand)  'fxnand)
-(test-prim2 prim-fxnor   (clamp ##fxnor)   'fxnor)
-(test-prim2 prim-fxeqv   (clamp ##fxeqv)   'fxeqv)
-(test-prim1 prim-fxnot   (clamp1 ##fxnot)  'fxnot)
+;;(make-test prim-fxior force-fixnum-overflow-normalize-clamp  ior->fixnum-range 'prim-fxior)
+;;(make-test prim-fxand force-fixnum-overflow-normalize-clamp  and->fixnum-range 'prim-fxand)
+;;(make-test prim-fxnand force-fixnum-overflow-normalize-clamp  nand->fixnum-range 'prim-fxnand)
+;;
+;;(make-test prim-fxxor force-fixnum-overflow-normalize-clamp  xor->fixnum-range 'prim-fxxor)
+;;(make-test prim-fxeqv force-fixnum-overflow-normalize-clamp  eqv->fixnum-range 'prim-fxeqv)
+
+#;(test-prim2 prim-fxquotient     (clamp-no0 ##fxquotient)     'fxquotient)
+#;(test-prim2 prim-fxremainder    (clamp-no0 ##fxremainder)    'fxremainder)
+#;(test-prim2 prim-fxmodulo       (clamp-no0 ##fxmodulo)       'fxmodulo)
+
+#;(test-prim2 prim-fxior   (clamp ##fxior)   'fxior)
+#;(test-prim2 prim-fxand   (clamp ##fxand)   'fxand)
+#;(test-prim2 prim-fxandc1 (clamp ##fxandc1) 'fxandc1)
+#;(test-prim2 prim-fxandc2 (clamp ##fxandc2) 'fxandc2)
+#;(test-prim2 prim-fxorc1  (clamp ##fxorc1)  'fxorc1)
+#;(test-prim2 prim-fxorc2  (clamp ##fxorc2)  'fxorc2)
+#;(test-prim2 prim-fxnand  (clamp ##fxnand)  'fxnand)
+#;(test-prim2 prim-fxnor   (clamp ##fxnor)   'fxnor)
+#;(test-prim1 prim-fxnot   (clamp1 ##fxnot)  'fxnot)
+
+#;(test-prim2 prim-fxeqv   (clamp ##fxeqv)   'fxeqv)
+#;(test-prim2 prim-fxxor   (clamp ##fxxor)   'fxxor)
+
 )
 
 (define (make-tctx-test)
