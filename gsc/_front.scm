@@ -352,7 +352,10 @@
 
                (let ((opt (assq 'bbv-merge-strategy opts))
                      (avoid-merge (assq 'avoid-merge-jump-cascade opts)))
-                 (set-bbv-merge-strategy! (and opt (cadr opt)) (and avoid-merge (cadr avoid-merge))))
+                 ;; note for the change of cadr avoid-merge to car avoid-merge :
+                 ;; at this point, if avoid merge is not false, we expected to have avoid-merge = ('avoid-merge-jump-cascade #t)
+                 ;; but the "#t" is omitted, so for now we only check if avoid-merge isn't empty 
+                 (set-bbv-merge-strategy! (and opt (cadr opt)) (and avoid-merge (eqv? 'avoid-merge-jump-cascade (car avoid-merge)))))
 
                (if compiler-option-bbv-json-trace (track-version-history-for-visualization-tool?-set! #t))
 
