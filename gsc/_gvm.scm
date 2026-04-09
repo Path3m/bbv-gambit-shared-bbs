@@ -3429,22 +3429,25 @@
 
       (bbs-entry-lbl-num-set! new-bbs (reach entry-lbl #f (make-bbvctx types-before)))
       (onrevive (bbs-entry-lbl-num new-bbs))
-      (let loop ()
+      
+      ;; SBBV MAIN LOOP
+      (let loop () 
         (let* ((task (queue-get! work-queue))
                (bb (queue-task-bb task))
                (version-lbl (queue-task-version-lbl task))
                (types (bbs-type-of-version-lbl bbs version-lbl)))
 
           (when (bbs-reachable? new-bbs version-lbl)
-            (if (need-merge? bb #f)
-                (if (need-merge? bb #t)
+            ;; basic idea : knowing that jump cascade will be removed afterward, we don't count them in the version limit
+            (if (need-merge? bb #f) ;; do we need to merge, jump or not  ?
+                (if (need-merge? bb #t) ;; if we ignore jump cascade, do we still need to merge ?
                     (begin
-                      (avoid-merge bb)
-                      (if (need-merge? bb #t)
+                      (avoid-merge bb) ;; are there versions which code hasn't been generated yet ? (and can be jump cascade ?)
+                      (if (need-merge? bb #t) ;; maybe there are new jump cascade, do we still need to merge ?
                           (begin
                             (set! total-merge-count
                                   (+ total-merge-count 1))
-                            (merge bb))
+                            (merge bb)) ;; we do merge
                           (set! avoided-merge-by-searching-jump-cascades
                                 (+ avoided-merge-by-searching-jump-cascades 1))))
                     (set! avoided-merge-by-ignored-jump-cascades
