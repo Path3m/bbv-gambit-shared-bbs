@@ -1,4 +1,4 @@
-#! /bin/sh
+#! /bin/bash
 ":";THISDIR="`dirname $0`";GSI="$THISDIR/../gsi/gsi";if test "`basename $0`" == "igsc.scm" ; then exec $GSI -:dar,=$THISDIR/.. -f $0 $*; else exec $GSI -:dar,=$THISDIR -f $0 $*; fi
 
 ;;;============================================================================
