@@ -422,14 +422,24 @@
 (define (bbs-next-lbl-num-set! bbs lbl)    (vector-set! bbs 1 lbl))
 (define (bbs-basic-blocks bbs)             (vector-ref bbs 2))
 (define (bbs-basic-blocks-set! bbs blocks) (vector-set! bbs 2 blocks))
-(define (bbs-entry-lbl-num bbs)            (vector-ref bbs 3))
-(define (bbs-entry-lbl-num-set! bbs lbl)
+
+;; at first we consider a singleton list that contain the only lbl num for this basic block set
+;; change the lbl num to have a list of possible label to handle multiple entry points
+(define (bbs-entry-lbls-nums bbs)          (vector-ref bbs 3))              
+(define (bbs-entry-lbl-num bbs)            (car (bbs-entry-lbls-nums bbs))) 
+(define (bbs-entry-lbls-nums-set! bbs lst-lbl)
   (let ((graph
           (or (bbs-ssr-graph bbs)
               (make-ssr-graph reachability-graph-dummy-source))))
     (vector-set! bbs 5 graph)
-    (add-edge! graph reachability-graph-dummy-source lbl))
-  (vector-set! bbs 3 lbl))
+    (for-each 
+      (lambda (lbl) 
+        (add-edge! graph reachability-graph-dummy-source lbl))
+      lst-lbl))
+  (vector-set! bbs 3 lst-lbl))
+(define (bbs-entry-lbl-num-set! bbs lbl)
+  (bbs-entry-lbls-nums-set! bbs (list lbl)))
+
 (define (bbs-versions bbs)                 (vector-ref bbs 4))
 (define (bbs-ssr-graph bbs)                (vector-ref bbs 5))
 (define (bbs-merge-mapping bbs)            (vector-ref bbs 6))
@@ -489,11 +499,17 @@
 
 (define (bbs-set-version-lbl-replacement! bbs from to) (table-set! (bbs-merge-mapping bbs) from to))
 (define (bbs-version-lbl-replacement-of bbs lbl)
-  (let* ((merged-mapping (bbs-merge-mapping bbs))
+  ;; get the label of the block that will replace the given lbl in the bbs
+  (let* ((merged-mapping (bbs-merge-mapping bbs)) ;; get the mapping of merged blocks = given a lbl version, return the block in which it had been merged (should be itself if it is not merged in any other block)
          (replacement-lbl (table-ref merged-mapping lbl #f)))
     (if (or (not replacement-lbl) (= replacement-lbl lbl))
-        lbl
-        (bbs-version-lbl-replacement-of bbs replacement-lbl))))
+        lbl ;; the replacement is the block itself
+        (bbs-version-lbl-replacement-of bbs replacement-lbl)))) ;; look if the found replacement hasn't been merged in a broader context ?
+(define (bbs-version-lbls-replacements-of bbs lst-lbl)
+  (map (lambda (lbl)
+          (bbs-version-lbl-replacement-of bbs lbl))
+    lst-lbl))
+
 
 (define (bbs-add-edge! new-bbs . rest)
   (apply add-edge! (bbs-ssr-graph new-bbs) rest))
@@ -1433,7 +1449,7 @@
             "bbs-remove-jump-cascades, unknown branch kind")))))
 
     (bbs-next-lbl-num-set! new-bbs (bbs-next-lbl-num bbs))
-    (bbs-entry-lbl-num-set! new-bbs (bbs-entry-lbl-num bbs))
+    (bbs-entry-lbls-nums-set! new-bbs (bbs-entry-lbls-nums bbs))
 
     (bbs-for-each-bb remove-cascade! bbs)
 
@@ -1462,9 +1478,9 @@
             new-bb)))
 
     (bbs-next-lbl-num-set! new-bbs (bbs-next-lbl-num bbs))
-    (bbs-entry-lbl-num-set! new-bbs (bbs-entry-lbl-num bbs))
+    (bbs-entry-lbls-nums-set! new-bbs (bbs-entry-lbls-nums bbs))
 
-    (reachable (bbs-entry-lbl-num bbs))
+    (for-each reachable (bbs-entry-lbls-nums bbs))
 
     (let loop ()
       (if (not (queue-empty? work-list))
@@ -1903,9 +1919,9 @@
 
           ;; Reconstruct bbs
 
-          (bbs-entry-lbl-num-set!
+          (bbs-entry-lbls-nums-set!
            new-bbs
-           (replacement-lbl-num (bbs-entry-lbl-num bbs)))
+           (map replacement-lbl-num (bbs-entry-lbls-nums bbs)))
 
           (bbs-for-each-bb
            (lambda (bb)
@@ -1990,7 +2006,7 @@
                       (loop new-bb)))))))))
 
     (bbs-next-lbl-num-set! new-bbs (bbs-next-lbl-num bbs))
-    (bbs-entry-lbl-num-set! new-bbs (bbs-entry-lbl-num bbs))
+    (bbs-entry-lbls-nums-set! new-bbs (bbs-entry-lbls-nums bbs))
 
     (bbs-for-each-bb remove-useless-jump bbs)
 
@@ -2136,7 +2152,10 @@
                 (schedule-around (remove-bb! x)))))
         (bb-references bb)))
 
-    (schedule-from (remove-bb! (lbl-num->bb (bbs-entry-lbl-num bbs) bbs)))
+    (for-each 
+      (lambda (lbl)
+        (schedule-from (remove-bb! (lbl-num->bb lbl bbs))))
+      (bbs-entry-lbls-nums bbs))
 
     (let ((new-bbs (make-bbs))
           (basic-blocks (make-stretchable-vector #f))
@@ -2163,9 +2182,9 @@
                #t)
               (loop (+ i 1)))))
 
-      (bbs-entry-lbl-num-set!
+      (bbs-entry-lbls-nums-set!
        new-bbs
-       (replacement-lbl-num (bbs-entry-lbl-num bbs)))
+       (map replacement-lbl-num (bbs-entry-lbls-nums bbs)))
 
       (bbs-determine-refs! new-bbs)
 
@@ -2357,16 +2376,17 @@
        (instr-comment-add! label 'doms all-lbls)))
    bbs)
 
-  (let* ((entry-lbl (bbs-entry-lbl-num bbs))
-         (bb (lbl-num->bb entry-lbl bbs))
-         (label (bb-label-instr bb)))
-    (instr-comment-add! label 'doms (list entry-lbl)))
+  (for-each (lambda (entry-lbl)
+      (let* ((bb (lbl-num->bb entry-lbl bbs))
+             (label (bb-label-instr bb)))
+        (instr-comment-add! label 'doms entry-lbl)))
+    (bbs-entry-lbls-nums bbs))
 
   (let loop ()
     (define changed? #f)
     (bbs-for-each-bb
      (lambda (bb)
-       (if (not (= (bbs-entry-lbl-num bbs) (bb-lbl-num bb)))
+       (if (not (member (bb-lbl-num bb) (bbs-entry-lbls-nums bbs)))
            (let* ((label
                    (bb-label-instr bb))
                   (precedents
@@ -3422,13 +3442,14 @@
 
         (queue-put! work-queue (make-queue-task bb new-lbl))))
 
-    (let* ((entry-lbl (bbs-entry-lbl-num bbs))
-           (entry-bb (lbl-num->bb entry-lbl bbs))
-           (entry-label (bb-label-instr entry-bb))
-           (types-before (generic-entry-frame-types (gvm-instr-frame entry-label))))
+    ;; TODO modify entry-lbl to be a list and modifiy all the subsequent use of that variable
+    (let* ((entry-lbls (bbs-entry-lbls-nums bbs))
+           (lst-entry-bb (map (lambda (lbl) (lbl-num->bb lbl bbs)) entry-lbls))
+           (lst-entry-label-instr (map bb-label-instr lst-entry-bb))
+           (lst-types-before (map (lambda (entry-label) (generic-entry-frame-types (gvm-instr-frame entry-label))) lst-entry-label-instr)))
 
-      (bbs-entry-lbl-num-set! new-bbs (reach entry-lbl #f (make-bbvctx types-before)))
-      (onrevive (bbs-entry-lbl-num new-bbs))
+      (bbs-entry-lbls-nums-set! new-bbs (map (lambda (entry-lbl types-before) (reach entry-lbl #f (make-bbvctx types-before))) entry-lbls lst-types-before))
+      (onrevive-many (bbs-entry-lbls-nums new-bbs))
       
       ;; SBBV MAIN LOOP
       (let loop () 
@@ -3457,7 +3478,7 @@
 
           (if (not (queue-empty? work-queue)) (loop))))
 
-      (bbs-entry-lbl-num-set! new-bbs (bbs-version-lbl-replacement-of bbs (bbs-entry-lbl-num new-bbs)))
+      (bbs-entry-lbls-nums-set! new-bbs (bbs-version-lbls-replacements-of bbs (bbs-entry-lbls-nums new-bbs)))
 
       (bbs-cleanup)))
 
@@ -4605,7 +4626,7 @@
 (define (write-bbs bbs options port)
   (bbs-for-each-bb
     (lambda (bb)
-      (if (= (bb-lbl-num bb) (bbs-entry-lbl-num bbs))
+      (if (member (bb-lbl-num bb) (bbs-entry-lbls-nums bbs))
         (begin (display "**** Entry block:" port) (newline port)))
       (write-bb bb options port)
       (newline port))
@@ -5002,16 +5023,22 @@
                                 targ-bbs
                                 targ-lbl)))))
 
+              ;; TODO : 
+              ;; - 'reference?' returns a PAIR of (entry-lbl . bbs)
+              ;; - if modified to retune a PAIR of (LIST entry-lbl . bbs)
+              ;;   then all the usage of 'reference?' must be handled accordingly
+              ;; - will return a list of references rather than a PAIR of (LIST . bbs)
               (define (reference? x)
+                ;; look where x is referenced
                 (let ((info (table-ref proc-tbl x #f)))
                   (if info ;; a label outside of this bbs?
                       (let* ((proc (car info))
                              (proc-index (cdr info))
                              (bbs (proc-obj-code proc)))
-                        (cons (bbs-entry-lbl-num bbs) bbs))
+                        (map (lambda (lbl) (cons lbl bbs)) (bbs-entry-lbls-nums bbs)))
                       (and (>= (string-length x) 2) ;; a label in this bbs?
                            (char=? (string-ref x 0) #\#)
-                           (string->number (substring x 1 (string-length x)))))))
+                           (list (string->number (substring x 1 (string-length x))))))))
 
               (define (add-edge from side targ-id-cluster cls width color label)
                 (let ((targ-id (car targ-id-cluster))
@@ -5116,15 +5143,18 @@
                                 (and last-instr?
                                      (pair? before)
                                      (equal? (car before) "")))
-                               (ref
-                                (reference? x)));;either (bbs . lbl) / lbl / #f
-                          (if (or branch-destination? ref)
+                               (lst-ref
+                                (reference? x)));;either 'list (bbs . lbl)' / 'list lbl' / #f
+                          (if (or branch-destination? lst-ref)
                               (if last-instr? ;; should arrow exit south?
                                   (let ((ref-id (gen-port)))
                                     (set! nb-ports (+ nb-ports 1))
                                     (if branch-destination?
-                                        (add-branch-edges ref-id ref)
-                                        (add-ref-edge ref-id ":s" ref))
+                                        (for-each 
+                                          (lambda (ref) 
+                                            (add-branch-edges ref-id ref)
+                                            (add-ref-edge ref-id ":s" ref))
+                                          lst-ref))
                                     `(,@(dot-digraph-gen-col
                                          #f
                                          "left"
@@ -5136,7 +5166,10 @@
                                       ,@(loop1 '()
                                                (cdr code))))
                                   (begin
-                                    (add-ref-edge line-id ":w" ref)
+                                    (for-each 
+                                      (lambda (ref) 
+                                        (add-ref-edge line-id ":w" ref)) 
+                                      lst-ref)
                                     (loop1 (cons
                                             (dot-digraph-gen-html-escape x)
                                             before)
@@ -5221,10 +5254,9 @@
                              frame-rows))))
                  (bb-info
                   (append
-                   (if (= (bbs-entry-lbl-num bbs)
-                          (bb-lbl-num bb))
-                       (list (cons 'entry (format-gvm-obj proc #f)))
-                       '())
+                   (if (member (bb-lbl-num bb) (bbs-entry-lbls-nums bbs))
+                      (list (cons 'entry (format-gvm-obj proc #f)))
+                      '())
                    (or (instr-comment-get (bb-label-instr bb) 'cfg-bb-info)
                        '())))
                  (locat-id-tbl
@@ -6985,7 +7017,12 @@
   (let* ((module-procs (vector-ref gvm-interpret-ctx 0))
          (main-proc (car module-procs))
          (main-bbs (proc-obj-code main-proc))
-         (entry-lbl-num (bbs-entry-lbl-num main-bbs))
+         (entry-lbl-num (
+            (lambda (bbs) (begin
+              (if (<= 1 (length (bbs-entry-lbls-nums bbs)))
+                (error main-bbs "Expected main-bbs to have at most one entry point to initialize interpreter state")
+                (car (bbs-entry-lbls-nums bbs)))))
+            main-bbs))
          (state
           (make-InterpreterState
             (init-RTE)                               ;; rte
@@ -7343,14 +7380,19 @@
               (let ((ret (or ret-label (InterpreterState-ref state backend-return-label-location))))
                 (InterpreterState-goto state (Label-bbs ret) (Label-id ret) #f))))))
       ((proc-obj? target)
-        (let ((target-bbs (proc-obj-code target)))
-          (InterpreterState-call-goto
-            state
-            target-bbs
-            (bbs-entry-lbl-num target-bbs)
-            exit-fs
-            nargs
-            ret-label)))
+        ;; jumping to bbs of another procedure
+        (let* ((target-bbs (proc-obj-code target))
+               (target-bb-lbl ;; for now, a procedure should have only one entry point, but wrapped in a list 
+                (if (= 1 (length (bbs-entry-lbls-nums target-bbs))) 
+                    (car (bbs-entry-lbls-nums target-bbs))
+                    (error target-bbs "Several entry point for procedures that are not part of the toplevel aren't currently handled."))))
+            (InterpreterState-call-goto
+              state
+              target-bbs
+              target-bb-lbl ;; TODO: modify the jump instruction; target lbl should be the lbl of the entry point actually targeted by the jump instruction
+              exit-fs
+              nargs
+              ret-label)))
       (else
         (InterpreterState-raise-error
           state
