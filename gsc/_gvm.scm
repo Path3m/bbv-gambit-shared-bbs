@@ -5036,9 +5036,9 @@
                              (proc-index (cdr info))
                              (bbs (proc-obj-code proc)))
                         (map (lambda (lbl) (cons lbl bbs)) (bbs-entry-lbls-nums bbs)))
-                      (and (>= (string-length x) 2) ;; a label in this bbs?
+                      (list (and (>= (string-length x) 2) ;; a label in this bbs?
                            (char=? (string-ref x 0) #\#)
-                           (list (string->number (substring x 1 (string-length x))))))))
+                                 (string->number (substring x 1 (string-length x))))))))
 
               (define (add-edge from side targ-id-cluster cls width color label)
                 (let ((targ-id (car targ-id-cluster))
@@ -5144,8 +5144,8 @@
                                      (pair? before)
                                      (equal? (car before) "")))
                                (lst-ref
-                                (reference? x)));;either 'list (bbs . lbl)' / 'list lbl' / #f
-                          (if (or branch-destination? lst-ref)
+                                (reference? x)));;either 'list (bbs . lbl)' / 'list lbl' / '(#f)
+                          (if (or branch-destination? (car lst-ref))
                               (if last-instr? ;; should arrow exit south?
                                   (let ((ref-id (gen-port)))
                                     (set! nb-ports (+ nb-ports 1))
@@ -5153,7 +5153,7 @@
                                         (for-each 
                                           (lambda (ref) 
                                             (add-branch-edges ref-id ref)
-                                            (add-ref-edge ref-id ":s" ref))
+                                            (when ref (add-ref-edge ref-id ":s" ref)))
                                           lst-ref))
                                     `(,@(dot-digraph-gen-col
                                          #f
@@ -5168,7 +5168,7 @@
                                   (begin
                                     (for-each 
                                       (lambda (ref) 
-                                        (add-ref-edge line-id ":w" ref)) 
+                                        (when ref (add-ref-edge line-id ":w" ref))) 
                                       lst-ref)
                                     (loop1 (cons
                                             (dot-digraph-gen-html-escape x)
