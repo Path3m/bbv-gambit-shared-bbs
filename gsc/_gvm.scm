@@ -2437,7 +2437,7 @@
   (pp (list 'avoided-merge-by-searching-jump-cascades avoided-merge-by-searching-jump-cascades)))
 
 (define debug-bbv? #f)
-(define track-version-history? #f)
+(define track-version-history? #t)
 (define track-version-history-for-visualization-tool? #f)
 
 (define track-version-history-counter 0)
@@ -2552,8 +2552,8 @@
 (define (bbs-type-specialize* bbs bbs-proc)
   (define bbs-proc-name (proc-obj-name bbs-proc))
 
-;;  (define column-sep "\x23b9;") ;; for display of history of versions
-  (define column-sep ":") ;; for display of history of versions
+    ;;(define column-sep "\x23b9;") ;; for display of history of versions
+    (define column-sep ":") ;; for display of history of versions
 
   (define details-sep #\_) ;; for separating details in history of versions
 
@@ -2823,12 +2823,7 @@
 
     (define (walk-bb bb types-before new-lbl)
       (let* ((orig-lbl (bb-lbl-num bb))
-             (new-bb #f)
-#;             (_
-              (if (= new-lbl 63)
-                  (begin
-                    (println (c#format-frame (c#gvm-instr-frame (c#bb-label-instr bb)) types-before 'combined '()))
-                    (##repl-debug-main)))))
+             (new-bb #f))
 
         (define show #t)
 
@@ -2912,7 +2907,6 @@
           (case (gvm-instr-kind gvm-instr)
 
             ((label)
-;;               (pprint '****label)
               (let ((new-instr
                     (case (label-kind gvm-instr)
 
@@ -2960,7 +2954,6 @@
                 new-instr))
 
             ((apply)
-;;               (pprint '****apply)
               (let* ((prim
                       (apply-prim gvm-instr))
                     (opnds
@@ -3031,7 +3024,6 @@
                 new-instr))
 
             ((copy)
-;;               (pprint '****copy)
               (let* ((opnd
                       (copy-opnd gvm-instr))
                     (new-opnd
@@ -3064,7 +3056,6 @@
                 new-instr))
 
             ((close)
-;;               (pprint '****close) (exit 1)
               (let loop1 ((lst (close-parms gvm-instr))
                           (types-after (resized-frame-types
                                         (gvm-instr-frame gvm-instr)
@@ -3144,7 +3135,6 @@
                             new-instr))))))
 
             ((ifjump)
-;;               (pprint '****ifjump)
               (let* ((test
                       (ifjump-test gvm-instr))
                     (opnds
@@ -3182,18 +3172,6 @@
                                     (and false-types
                                         (reach* (ifjump-false gvm-instr)
                                                 false-types))))
-
-  #;
-  (if (= new-lbl 62)
-      (begin
-        (pp 'IFJUMP)
-        (println (format-frame (gvm-instr-frame (bb-label-instr bb)) types-before 'combined '()))
-        (println (format-frame (gvm-instr-frame gvm-instr) types-before 'combined '()))
-;        (pp types-before)
-;        (pp types-after)
-;        (pp true-types)
-;        (pp false-types)
-))
 
                               (if true-lbl
                                   (if false-lbl
@@ -3237,14 +3215,12 @@
                 new-instr))
 
             ((switch)
-;;               (pprint '****switch) (exit 1)
               (let ((opnd (walk-opnd (switch-opnd gvm-instr))))
                 '(for-each (lambda (c) (scan-obj (switch-case-obj c)))
                           (switch-cases gvm-instr))
                 types-after))
 
             ((jump)
-;;               (pprint '****jump)
               (let* ((opnd
                       (jump-opnd gvm-instr))
                     (opnd-type-before (and (locenv-loc? opnd) (opnd-type opnd opnd types-before)))
@@ -3486,12 +3462,13 @@
     (bbs-for-each-bb
      (lambda (bb)
        (let* ((orig-lbl (instr-comment-get (bb-label-instr bb) 'orig-lbl))
+              (versions (bbs-versions bbs))
               (bb-versions (and orig-lbl (table-ref versions orig-lbl #f)))
               (info
                (call-with-output-string
                  (lambda (port)
                    (if bb-versions
-                       (let ((text-grid (vector-ref bb-versions 2)))
+                       (let ((text-grid (bb-versions-text-grid bb-versions)))
                          (text-grid-set! text-grid 0 (text-grid-cols text-grid) column-sep)
                          (let loop1 ((col 0))
                            (if (< col (text-grid-cols text-grid))
@@ -3529,21 +3506,19 @@
 
   (set! type-top-counter 0) ;; TODO: find a better place for this...
 
-;;  (write-bbs bbs '() (current-output-port))
-
   (walk-bbs bbs)
 
-  #;
   (if track-version-history?
       (bbs-for-each-bb
        (lambda (bb)
          (let* ((lbl (bb-lbl-num bb))
+                (versions (bbs-versions bbs))
                 (bb-versions (table-ref versions lbl #f)))
            (if (and bb-versions (show-version-history-of-lbl lbl))
                (let ((output1
                       (call-with-output-string
                         (lambda (port)
-                          (let ((text-grid (vector-ref bb-versions 2)))
+                          (let ((text-grid (bb-versions-text-grid bb-versions)))
                             (text-grid-set! text-grid 0 (text-grid-cols text-grid) column-sep)
                             (let loop1 ((col 0))
                               (if (< col (text-grid-cols text-grid))
@@ -3579,9 +3554,8 @@
                                (bb-label-instr bb)
                                'cfg-bb-info2
                                info))))))
-                  (table->list (vector-ref bb-versions 0)))))))
-       bbs))
-
+                  (table->list (bb-versions-all-versions bb-versions)))))))
+      bbs))
   (finalize))
 
 (define (debug-this-bb? bb)
@@ -5037,7 +5011,7 @@
                              (bbs (proc-obj-code proc)))
                         (map (lambda (lbl) (cons lbl bbs)) (bbs-entry-lbls-nums bbs)))
                       (list (and (>= (string-length x) 2) ;; a label in this bbs?
-                           (char=? (string-ref x 0) #\#)
+                                 (char=? (string-ref x 0) #\#)
                                  (string->number (substring x 1 (string-length x))))))))
 
               (define (add-edge from side targ-id-cluster cls width color label)
