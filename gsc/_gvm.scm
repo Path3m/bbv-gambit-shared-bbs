@@ -190,7 +190,12 @@
           strict-pat
           lift-pat
           type
-          standard)
+          standard
+
+          ;; lbl of the basic bloc that must be kept even when not used in a globalized bbs, the actual roots of the procedure 
+          ;; if the bbs is globalized then the bbs roots and procedure roots might differ
+          ;; but if the bbs is the actual bbs of the procedure then they should be equal 
+          #!optional roots) 
   (let ((proc-obj
           (vector
             proc-obj-tag
@@ -216,7 +221,10 @@
             lift-pat
             type
             standard
-            #f))) ;; dead-end?
+            #f ;; dead-end?
+            (if (null? roots) ;; setting the entry lbl for proc that are part of a globalized bbs
+              (bbs-entry-lbls-nums code) ;; first root of the code 
+              roots)))) 
     (proc-obj-specialize-set! proc-obj (lambda (env call) call))
     proc-obj))
 
@@ -251,6 +259,8 @@
 (define (proc-obj-type obj)                   (vector-ref obj 21))
 (define (proc-obj-standard obj)               (vector-ref obj 22))
 (define (proc-obj-dead-end? obj)              (vector-ref obj 23))
+(define (proc-obj-roots obj)                  (vector-ref obj 24))
+
 (define (proc-obj-name-set! obj x)            (vector-set! obj 1 x))
 (define (proc-obj-c-name-set! obj x)          (vector-set! obj 2 x))
 (define (proc-obj-primitive?-set! obj x)      (vector-set! obj 3 x))
@@ -274,6 +284,7 @@
 (define (proc-obj-type-set! obj x)            (vector-set! obj 21 x))
 (define (proc-obj-standard-set! obj x)        (vector-set! obj 22 x))
 (define (proc-obj-dead-end?-set! obj x)       (vector-set! obj 23 x))
+(define (proc-obj-roots-set! obj roots)       (vector-set! obj 24 roots))
 
 (define (make-pattern nb-parms nb-opts nb-keys rest?)
   (let* ((max-pos-args (- nb-parms nb-keys (if rest? 1 0)))
@@ -505,10 +516,6 @@
     (if (or (not replacement-lbl) (= replacement-lbl lbl))
         lbl ;; the replacement is the block itself
         (bbs-version-lbl-replacement-of bbs replacement-lbl)))) ;; look if the found replacement hasn't been merged in a broader context ?
-(define (bbs-version-lbls-replacements-of bbs lst-lbl)
-  (map (lambda (lbl)
-          (bbs-version-lbl-replacement-of bbs lbl))
-    lst-lbl))
 
 
 (define (bbs-add-edge! new-bbs . rest)
@@ -675,10 +682,10 @@
   (vector 'label frame #f comment lbl-num 'simple))
 
 (define (make-label-entry lbl-num nb-parms opts keys rest? closed? frame comment)
-  (vector 'label frame #f comment lbl-num 'entry nb-parms opts keys rest? closed?))
+  (vector 'label frame #f comment lbl-num 'entry nb-parms opts keys rest? closed? (make-table)))
 
 (define (make-label-return lbl-num frame comment)
-  (vector 'label frame #f comment lbl-num 'return))
+  (vector 'label frame #f comment lbl-num 'return (make-table)))
 
 (define (make-label-task-entry lbl-num frame comment)
   (vector 'label frame #f comment lbl-num 'task-entry))
@@ -695,6 +702,9 @@
 (define (label-entry-keys gvm-instr)     (vector-ref gvm-instr 8))
 (define (label-entry-rest? gvm-instr)    (vector-ref gvm-instr 9))
 (define (label-entry-closed? gvm-instr)  (vector-ref gvm-instr 10))
+(define (label-entry-versions gvm-instr) (vector-ref gvm-instr 11))
+
+(define (label-return-versions gvm-instr) (vector-ref gvm-instr 6))
 
 (define (make-apply prim opnds loc frame comment)
   (vector 'apply frame #f comment prim opnds loc))
@@ -1034,7 +1044,7 @@
 ;; through the process.  The first basic block of a 'purified' basic block set
 ;; is always the entry point.
 
-(define (bbs-purify bbs proc)
+(define (bbs-purify bbs procs)
 
   (define purify? #t)
 
@@ -1047,11 +1057,11 @@
 
   (if (not purify?)
 
-      (let ((new-bbs (bbs-type-specialize bbs proc)))
+      (let ((new-bbs (bbs-type-specialize bbs procs)))
         (bbs-determine-refs! new-bbs)
         (bbs-order new-bbs))
 
-      (let loop ((bbs0 (bbs-type-specialize (cdr (purify-step bbs)) proc)))
+      (let loop ((bbs0 (bbs-type-specialize (cdr (purify-step bbs)) procs)))
         (let* ((bbs1-bbs2 (purify-step bbs0))
                (bbs1 (car bbs1-bbs2))
                (bbs2 (cdr bbs1-bbs2)))
@@ -1174,23 +1184,7 @@
                      #f
                      (gvm-instr-frame last-jump/ret)
                      (gvm-instr-comment-copy last-jump/ret))))
-                  (bb-branch-instr-set! new-bb2 new-branch-instr)
-#;
-(if (memv (bb-lbl-num new-bb) '(33 53))
-    (begin
-      (println "zzzzzzzzzzzzzzzzzzzzzzzz")
-      (write-bb new-bb '() (current-output-port))
-      (newline)
-      (write-bb new-bb2 '() (current-output-port))
-      (newline)
-      (let ((dest-bb (and (eq? (gvm-instr-kind new-branch-instr) 'jump) (jump-lbl? new-branch-instr) (lbl-num->bb (jump-lbl? new-branch-instr) bbs))))
-        (pp (list (gvm-instr-kind new-branch-instr)))
-        (if dest-bb
-            (begin
-              (write-bb new-bb '() (current-output-port))
-              (newline))))))
-
-))))
+                  (bb-branch-instr-set! new-bb2 new-branch-instr)))))
 
         (stretchable-vector-set!
          (bbs-basic-blocks new-bbs)
@@ -1305,11 +1299,7 @@
                                           (set! show-locenv? #t))))
                                  (new-types (types-truncate
                                              (gvm-instr-types branch)
-                                             new-frame))
-                                 #;
-                                 (_ (if last-jump/ret (set! show-locenv? #f)))
-
-)
+                                             new-frame)))
 
                             (define (adjust-opnd opnd)
                               (cond ((stk? opnd)
@@ -1809,7 +1799,7 @@
              (frame-eq? (gvm-instr-frame instr1) (gvm-instr-frame instr2))
              (not (has-debug-info? instr1))
              (not (has-debug-info? instr2))
-;;;;;;;;;;             (equal? (gvm-instr-types instr1) (gvm-instr-types instr2))
+              ;; (equal? (gvm-instr-types instr1) (gvm-instr-types instr2))
              (case kind1
 
                ((label)
@@ -2437,7 +2427,7 @@
   (pp (list 'avoided-merge-by-searching-jump-cascades avoided-merge-by-searching-jump-cascades)))
 
 (define debug-bbv? #f)
-(define track-version-history? #t)
+(define track-version-history? #f)
 (define track-version-history-for-visualization-tool? #f)
 
 (define track-version-history-counter 0)
@@ -2497,7 +2487,7 @@
 (define instr-cost 1)
 (define call-cost 100)
 
-(define (bbs-type-specialize bbs proc)
+(define (bbs-type-specialize bbs procs)
 
   (define (any-bb-has-version-limit-above-0?)
     (let ((has-version-limit-above-0? #f))
@@ -2511,7 +2501,7 @@
       has-version-limit-above-0?))
 
   (if (any-bb-has-version-limit-above-0?)
-      (bbs-type-specialize* bbs proc) ;; create a specialized bbs
+      (bbs-type-specialize* bbs procs) ;; create a specialized bbs
       bbs)) ;; leave bbs intact
 
 (define (bb-version-limit bb)
@@ -2549,8 +2539,8 @@
               (cdr lst))
         types)))
 
-(define (bbs-type-specialize* bbs bbs-proc)
-  (define bbs-proc-name (proc-obj-name bbs-proc))
+(define (bbs-type-specialize* bbs bbs-procs)
+  (define bbs-proc-names (map proc-obj-name bbs-procs))
 
     ;;(define column-sep "\x23b9;") ;; for display of history of versions
     (define column-sep ":") ;; for display of history of versions
@@ -3223,7 +3213,14 @@
             ((jump)
               (let* ((opnd
                       (jump-opnd gvm-instr))
-                    (opnd-type-before (and (locenv-loc? opnd) (opnd-type opnd opnd types-before)))
+                    (opnd-val (and (obj? opnd) (obj-val opnd)))
+                    (jump-to-bbs-procs? (and opnd-val
+                                             (proc-obj? opnd-val)
+                                             (member opnd-val bbs-procs)))
+                    (opnd-type-before (or (and (locenv-loc? opnd) (opnd-type opnd opnd types-before))
+                                          ;; jump to another toplevel procedure defined in the global bbs
+                                          (and jump-to-bbs-procs?
+                                               (make-type-singleton opnd-val))))
                     (opnd-singleton (and (type-singleton? opnd-type-before) (type-singleton-val opnd-type-before)))
                     (opnd-is-proc? (and opnd-singleton (proc-obj? opnd-singleton)))
                     (opnd-is-primitive? (and opnd-is-proc? (proc-obj-primitive? opnd-singleton)))
@@ -3263,7 +3260,8 @@
                             (make-lbl-obj ret new-ret 'return types-return)))
                           types-after))
                     (new-opnd
-                      (if (locenv-loc? opnd)
+                      (cond 
+                        ((locenv-loc? opnd)
                           (let ((type (opnd-type opnd opnd types-before)))
                             (if (type-singleton? type)
                                 (let ((val (type-singleton-val type)))
@@ -3281,11 +3279,14 @@
                                         (make-lbl (reach* lbl
                                                           merged-types)))
                                       (make-obj val)))
-                                opnd))
-                          (if (lbl? opnd)
-                              (make-lbl (reach* (lbl-num opnd)
-                                                types-after))
-                              opnd)))
+                                opnd)))
+                        ((lbl? opnd)
+                          (make-lbl (reach* (lbl-num opnd)
+                                            types-after)))
+                        (jump-to-bbs-procs? 
+                          (make-lbl (reach* (car (proc-obj-roots opnd-val))
+                                            types-after)))
+                        (else opnd)))
                     (new-instr
                       (make-jump
                       new-opnd
@@ -3300,7 +3301,17 @@
                           (jump-safe? gvm-instr))
                       (gvm-instr-frame gvm-instr)
                       (gvm-instr-comment-copy gvm-instr))))
+
                 (gvm-instr-types-set! new-instr types-after)
+                
+                ;;(when (and (obj? opnd) 
+                ;;           (proc-obj? (obj-val opnd))
+                ;;           (equal? "main" (proc-obj-name (obj-val opnd))))
+                ;;  (newline)
+                ;;  (write-gvm-instr new-instr '() (current-output-port) bb)
+                ;;  (newline)
+                ;;  (step))
+
                 new-instr)))))
 
         (let ((new-label-instr (walk-instr (bb-label-instr bb) types-before)))
@@ -3418,7 +3429,6 @@
 
         (queue-put! work-queue (make-queue-task bb new-lbl))))
 
-    ;; TODO modify entry-lbl to be a list and modifiy all the subsequent use of that variable
     (let* ((entry-lbls (bbs-entry-lbls-nums bbs))
            (lst-entry-bb (map (lambda (lbl) (lbl-num->bb lbl bbs)) entry-lbls))
            (lst-entry-label-instr (map bb-label-instr lst-entry-bb))
@@ -3454,7 +3464,11 @@
 
           (if (not (queue-empty? work-queue)) (loop))))
 
-      (bbs-entry-lbls-nums-set! new-bbs (bbs-version-lbls-replacements-of bbs (bbs-entry-lbls-nums new-bbs)))
+      (bbs-entry-lbls-nums-set! 
+        new-bbs 
+        (map 
+          (lambda (lbl) (bbs-version-lbl-replacement-of bbs lbl)) 
+          (bbs-entry-lbls-nums new-bbs)))
 
       (bbs-cleanup)))
 
@@ -3496,7 +3510,18 @@
 
     (bbs-for-each-bb
      (lambda (bb)
-       (bb-clone-replacing-lbls bb new-bbs (lambda (lbl) (bbs-version-lbl-replacement-of bbs lbl)) #f))
+       (let* ((label (bb-label-instr bb))
+              (lbl (bb-lbl-num bb))
+              (lbl-kind (label-kind label))
+              (ctx-versions-map
+                  (or (and (eq? lbl-kind 'entry) 
+                           (label-entry-versions label)) 
+                      (and (eq? lbl-kind 'return)
+                           (label-return-versions label)))))
+        (if ctx-versions-map
+          (let ((bb-versions (table-ref (bbs-versions bbs) lbl #f)))
+            (table-set! ctx-versions-map bb-lbl-num bb-versions))
+          (bb-clone-replacing-lbls bb new-bbs (lambda (lbl) (bbs-version-lbl-replacement-of bbs lbl)) #f))))
      new-bbs)
 
     (if track-version-history?

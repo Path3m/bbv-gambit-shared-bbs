@@ -720,6 +720,87 @@
             #f)))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;; take a list of proc object, create a global bbs with all procedure in the list
+;; pointing toward the bbs, the global bbs contains all the blocks in the bbs of the 
+;; procedures, numbered correctly
+(define (procs-bbs-union! proc-lst)
+  ;; TODO :
+  ;; - ensure that if new version of the root are generated, the root stays the version of the entry point with the most general context
+  ;; - ensure that the root is kept even after the bbs is purified
+  ;;
+  ;; DONE: for each proc do:
+  ;; - take the bbs of the proc and do:
+  ;;    - get the list of roots/entry points and add it to the entry points/roots of the GBBS
+  ;;    - get the list of BB and add them to the GBBS
+  ;;    - no need for => (get the table of BB version and add it to the GBBS) because the table is only useful during the walk-bbs proc of the bbs-specialize procedure
+  ;;    - the next infos are probably not used outside of the bbv either, then they do not need to be initialized here   
+  ;;      - get the ssr-graph and add each edges to the GBBS
+  ;;      - add the merge-mapping and version<->types mapping 
+  ;; - set the bbs of the proc to the global bbs, and the proc entry point to its entry block in the global bbs 
+  (define glb-bbs-next-lbl-num 0)
+
+  ;; create the global bbs
+  (let ((global-bbs (make-bbs))
+        (lbl-offset 0))
+    
+    (bbs-entry-lbls-nums-set! global-bbs '())
+    
+    (for-each 
+      (lambda (proc)
+        (let* ((proc-bbs      (proc-obj-code proc))
+               (proc-new-roots '()))
+
+          ;; adding the basic blocks renumbered correctly
+          (bbs-for-each-bb
+            (lambda (bb)
+              (bb-clone-replacing-lbls bb global-bbs (lambda (lbl) (+ lbl-offset lbl)) #t)
+
+              ;; adding the roots of the procedure to the root of the bbs
+              ;; and filling the new roots of the procedure (after renumbering)
+              (when (member (bb-lbl-num bb) (bbs-entry-lbls-nums proc-bbs))
+                (let ((new-root-lbl (+ lbl-offset (bb-lbl-num bb))))
+                  (bbs-entry-lbls-nums-set! global-bbs (cons new-root-lbl (bbs-entry-lbls-nums global-bbs)))
+                  (set! proc-new-roots                 (cons new-root-lbl proc-new-roots)))))
+            proc-bbs)
+
+          ;; setting the code of the proc to the GBBS
+          (proc-obj-code-set! proc global-bbs)
+          ;; MUST SET THE ENTRY OF THE PROC TO ITS'S ACTUAL ENTRY AND NOT THE FULL POSSIBLE ENTRIES OF THE BBS
+          (proc-obj-roots-set! proc proc-new-roots)
+
+          (set! lbl-offset (+ lbl-offset (bbs-next-lbl-num proc-bbs)))))
+      proc-lst)
+
+    (bbs-next-lbl-num-set! global-bbs (+ lbl-offset 1))
+    global-bbs))
+
+;; tries to find a procedure that doesn't referenced the same 
+;; bbs as the others in the given list of procedures
+(define (proc-with-different-bbs procs)
+  (let loop ((base-bbs (proc-obj-code (car procs)))
+             (lst-proc (cdr procs)))
+    (cond
+      ((null? lst-proc)
+        #f) 
+      ((eq? base-bbs (proc-obj-code (car lst-proc)))
+        (loop base-bbs (cdr lst-proc)))
+      (else
+        (car lst-proc)))))
+
+;; maps a bbs to the list of procedure that references it
+(define (make-bbs2proc-mapping procs)
+  (define bbs2proc (make-table))
+  
+  (for-each
+    (lambda (proc)
+      (let* ((key  (proc-obj-code proc))
+             (ref? (table-ref bbs2proc key #f))
+             (val  (if ref? (cons proc ref?) (list proc))))
+        (table-set! bbs2proc (proc-obj-code proc) val)))
+    procs)
+  bbs2proc)
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 (define profile-with-statprof #f)
 
@@ -898,25 +979,37 @@
             (newline info-port)
             (newline info-port)))
 
-      (proc-obj-code-set! main-proc (bbs-purify *bbs* main-proc))
+      ;; TODO ; should be useless to perform bbs-purify here, we could only have an assignement ?
+      ;; what changes are made between the versionning global and the versionning local ?
+      (proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc))) #;(proc-obj-code-set! proc *bbs*)
 
-      (set! *bb* '())
-      (set! *bbs* '())
-      (set! *proc* '())
-      (set! *global-env* '())
+      (let ((all-procs (cons main-proc const-procs)))
+        (set! *bbs* (procs-bbs-union! all-procs))
+        (let ((glb-bbs-purified (bbs-purify *bbs* all-procs)))
+          (for-each 
+            (lambda (proc) (proc-obj-code-set! proc glb-bbs-purified))
+            all-procs))
 
-      (set! definition-table '())
-      (set! live-definition-queue '())
-      (set! proc-queue '())
-      (set! known-procs '())
+        (set! *bb* '())
+        (set! *bbs* '())
+        (set! *proc* '())
+        (set! *global-env* '())
 
-      (clear-context)
+        (set! definition-table '())
+        (set! live-definition-queue '())
+        (set! proc-queue '())
+        (set! known-procs '())
 
-      (if profile-with-statprof (statprof-end "./gsc-profile"))
+        (clear-context)
 
-      (cons main-proc
-            (reverse
-             (keep proc-obj-code const-procs))))))
+        (if profile-with-statprof (statprof-end "./gsc-profile"))
+
+        (step)
+        ;; shouldn't be needed anymor
+        ;; (cons main-proc
+        ;;       (reverse
+        ;;         (keep proc-obj-code const-procs)))
+        all-procs))))
 
 (define *bb* '())
 (define *bbs* '())
@@ -1124,7 +1217,9 @@
                                       (do-body)))
                   (do-body))
 
-              (proc-obj-code-set! proc (bbs-purify *bbs* proc))
+              ;; TODO : see if the procedures are already handled by performing the bbv on the global bbs,
+              ;; then purifying here would be useless, we just need the first generated bbs
+              (proc-obj-code-set! proc (bbs-purify *bbs* (list proc))) #;(proc-obj-code-set! proc *bbs*) 
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)
