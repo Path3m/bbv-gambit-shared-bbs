@@ -4709,6 +4709,13 @@
 (set! show-source-location? #f)
 
 (define (virtual.dump-gvm procs port)
+  (define dumped-bbs (make-table))
+  (define root->proc (get-root-map procs))
+
+  (define (gvm-instr->proc gvm-instr) 
+    (let ((lbl-num  (and (eq? 'label (gvm-instr-kind gvm-instr))
+                         (label-lbl-num gvm-instr))))
+      (root->proc lbl-num)))
 
   (define (dump-proc p)
 
@@ -4723,51 +4730,58 @@
                     (display (code-slots-needed code) port)
                     (display " | " port)))
 
+              (let ((proc (gvm-instr->proc gvm-instr)))
+                (when proc
+                  (newline port)
+                  (display "**** Entry of " port)
+                  (if (proc-obj-primitive? proc)
+                      (display "#<primitive " port)
+                      (display "#<procedure " port))
+                  (write (string->canonical-symbol (proc-obj-name proc)) port)
+                  (display "> =" port)
+                  (newline port)))
+
               (write-gvm-instr gvm-instr '() port (code-bb code))
               (newline port)))))
-
-    (if (proc-obj-primitive? p)
-        (display "**** #<primitive " port)
-        (display "**** #<procedure " port))
-    (write (string->canonical-symbol (proc-obj-name p)) port)
-    (display "> =" port)
-    (newline port)
 
     (let ((x (proc-obj-code p)))
       (if (bbs? x)
 
-          (let loop ((l (bbs->code-list x))
+          (when (not (table-ref dumped-bbs x #f))
+            (let loop ((l (bbs->code-list x))
                      (prev-filename "")
                      (prev-line 0))
-            (if (pair? l)
-                (let* ((code (car l))
-                       (instr (code-gvm-instr code))
-                       (node (instr-comment-get instr 'node))
-                       (src (node-source node))
-                       (loc (and src (source-locat src)))
-                       (filename
-                        (if (and loc (string? (vector-ref loc 0))) ;;;;;;;;;;;;;
-                            (vector-ref loc 0)
-                            prev-filename))
-                       (line
-                        (if (and loc (string? (vector-ref loc 0)))
-                            (+ (**filepos-line (vector-ref loc 1)) 1)
-                            prev-line)))
-                  (if (and show-source-location?
-                           (or (not (string=? filename prev-filename))
-                               (not (= line prev-line))))
-                      (begin
-                        (display "#line " port)
-                        (display line port)
-                        (if (not (string=? filename prev-filename))
-                            (begin
-                              (display " " port)
-                              (write filename port)))
-                        (newline port)))
+              (if (pair? l)
+                  (let* ((code (car l))
+                         (instr (code-gvm-instr code))
+                         (node (instr-comment-get instr 'node))
+                         (src (node-source node))
+                         (loc (and src (source-locat src)))
+                         (filename
+                          (if (and loc (string? (vector-ref loc 0))) ;;;;;;;;;;;;;
+                              (vector-ref loc 0)
+                              prev-filename))
+                         (line
+                          (if (and loc (string? (vector-ref loc 0)))
+                              (+ (**filepos-line (vector-ref loc 1)) 1)
+                              prev-line)))
+                    (if (and show-source-location?
+                             (or (not (string=? filename prev-filename))
+                                 (not (= line prev-line))))
+                        (begin
+                          (display "#line " port)
+                          (display line port)
+                          (if (not (string=? filename prev-filename))
+                              (begin
+                                (display " " port)
+                                (write filename port)))
+                          (newline port)))
 
-                  (dump-code code)
-                  (loop (cdr l) filename line))
-                (newline port)))
+                    (dump-code code)
+                    (loop (cdr l) filename line))
+                  (begin
+                    (newline port)
+                    (table-set! dumped-bbs x #t)))))
 
           (begin
             (display "C procedure of arity " port)
