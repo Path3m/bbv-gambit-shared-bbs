@@ -747,26 +747,24 @@
     
     (for-each 
       (lambda (proc)
-        (let* ((proc-bbs      (proc-obj-code proc))
-               (proc-new-roots '()))
+        (define (replace-lbl lbl) (+ lbl-offset lbl))
+
+        (let ((proc-bbs (proc-obj-code proc))
+              (old-proc-root-lbl (proc-obj-root proc)))
 
           ;; adding the basic blocks renumbered correctly
           (bbs-for-each-bb
             (lambda (bb)
-              (bb-clone-replacing-lbls bb global-bbs (lambda (lbl) (+ lbl-offset lbl)) #t)
-
-              ;; adding the roots of the procedure to the root of the bbs
-              ;; and filling the new roots of the procedure (after renumbering)
-              (when (member (bb-lbl-num bb) (bbs-entry-lbls-nums proc-bbs))
-                (let ((new-root-lbl (+ lbl-offset (bb-lbl-num bb))))
-                  (bbs-entry-lbls-nums-set! global-bbs (cons new-root-lbl (bbs-entry-lbls-nums global-bbs)))
-                  (set! proc-new-roots                 (cons new-root-lbl proc-new-roots)))))
+              (bb-clone-replacing-lbls bb global-bbs replace-lbl #t))
             proc-bbs)
 
           ;; setting the code of the proc to the GBBS
           (proc-obj-code-set! proc global-bbs)
-          ;; MUST SET THE ENTRY OF THE PROC TO ITS'S ACTUAL ENTRY AND NOT THE FULL POSSIBLE ENTRIES OF THE BBS
-          (proc-obj-roots-set! proc proc-new-roots)
+
+          ;; adding the root of the procedure to the roots of the bbs
+          (let ((new-proc-root-lbl (replace-lbl old-proc-root-lbl)))
+            (bbs-entry-lbls-nums-set! global-bbs (cons new-proc-root-lbl (bbs-entry-lbls-nums global-bbs)))
+            (proc-obj-root-set! proc new-proc-root-lbl))
 
           (set! lbl-offset (+ lbl-offset (bbs-next-lbl-num proc-bbs)))))
       proc-lst)
@@ -981,7 +979,9 @@
 
       ;; TODO ; should be useless to perform bbs-purify here, we could only have an assignement ?
       ;; what changes are made between the versionning global and the versionning local ?
-      (proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc))) #;(proc-obj-code-set! proc *bbs*)
+      ;;(proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
+      (proc-obj-code-set! main-proc *bbs*)
+      (proc-obj-root-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
 
       (let ((all-procs (cons main-proc const-procs)))
         (set! *bbs* (procs-bbs-union! all-procs))
@@ -1219,7 +1219,9 @@
 
               ;; TODO : see if the procedures are already handled by performing the bbv on the global bbs,
               ;; then purifying here would be useless, we just need the first generated bbs
-              (proc-obj-code-set! proc (bbs-purify *bbs* (list proc))) #;(proc-obj-code-set! proc *bbs*) 
+              ;; (proc-obj-code-set! proc (bbs-purify *bbs* (list proc)))
+              (proc-obj-code-set! proc *bbs*) 
+              (proc-obj-root-set! proc (car (bbs-entry-lbls-nums *bbs*)))
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)

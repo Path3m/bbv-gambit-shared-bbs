@@ -195,7 +195,7 @@
           ;; lbl of the basic bloc that must be kept even when not used in a globalized bbs, the actual roots of the procedure 
           ;; if the bbs is globalized then the bbs roots and procedure roots might differ
           ;; but if the bbs is the actual bbs of the procedure then they should be equal 
-          #!optional roots) 
+          #!optional root) 
   (let ((proc-obj
           (vector
             proc-obj-tag
@@ -222,9 +222,12 @@
             type
             standard
             #f ;; dead-end?
-            (if (null? roots) ;; setting the entry lbl for proc that are part of a globalized bbs
-              (bbs-entry-lbls-nums code) ;; first root of the code 
-              roots)))) 
+            ;; root is the label of the generic entry point in the bbs for the proc
+            (if (and root (not (null? root)))
+              root
+              (if code
+                (car (bbs-entry-lbls-nums code))
+                #f)))))
     (proc-obj-specialize-set! proc-obj (lambda (env call) call))
     proc-obj))
 
@@ -259,7 +262,7 @@
 (define (proc-obj-type obj)                   (vector-ref obj 21))
 (define (proc-obj-standard obj)               (vector-ref obj 22))
 (define (proc-obj-dead-end? obj)              (vector-ref obj 23))
-(define (proc-obj-roots obj)                  (vector-ref obj 24))
+(define (proc-obj-root obj)                   (vector-ref obj 24))
 
 (define (proc-obj-name-set! obj x)            (vector-set! obj 1 x))
 (define (proc-obj-c-name-set! obj x)          (vector-set! obj 2 x))
@@ -284,7 +287,21 @@
 (define (proc-obj-type-set! obj x)            (vector-set! obj 21 x))
 (define (proc-obj-standard-set! obj x)        (vector-set! obj 22 x))
 (define (proc-obj-dead-end?-set! obj x)       (vector-set! obj 23 x))
-(define (proc-obj-roots-set! obj roots)       (vector-set! obj 24 roots))
+(define (proc-obj-root-set! obj root)         (vector-set! obj 24 root))
+
+(define (proc-obj-replace-root! obj replace-root) 
+  (proc-obj-root-set! obj (replace-root (proc-obj-root obj))))
+
+(define (get-root-map procs)
+  (define mapping (make-table))
+  
+  (for-each
+    (lambda (proc)
+      (table-set! mapping (proc-obj-root proc) proc))
+    procs)
+  
+  (lambda (lbl)
+    (table-ref mapping lbl #f)))
 
 (define (make-pattern nb-parms nb-opts nb-keys rest?)
   (let* ((max-pos-args (- nb-parms nb-keys (if rest? 1 0)))
@@ -1043,37 +1060,101 @@
 ;; 'references' and 'precedents' fields of each basic block are also filled in
 ;; through the process.  The first basic block of a 'purified' basic block set
 ;; is always the entry point.
+(define (bb-self-jump? bb)
+  (let* ((branch (bb-branch-instr bb))
+         (bb-lbl (bb-lbl-num bb))
+         (jump-opnd (and (eq? (gvm-instr-kind branch) 'jump)
+                         (jump-opnd branch)))
+         (target-lbl (and jump-opnd 
+                          (lbl? jump-opnd)
+                          (lbl-num jump-opnd))))
+    (and target-lbl (= target-lbl bb-lbl))))
+
+(define (get-bb-string bb)
+  (let ((str-port (open-string)))
+    (write-bb bb '() str-port)
+    (let ((bb-string (get-output-string str-port)))
+      (close-output-port str-port)
+      bb-string)))
+
+(define (assert-no-self-jump bbs procs blame)
+  (bbs-for-each-bb
+    (lambda (bb)
+      (when (bb-self-jump? bb)
+        (let ((bb-string (get-bb-string bb)))
+          (error bb-string `(-- simple jump to the same block leads to endless loop : caused by ,blame)))))
+    bbs)
+  #t)
+
+(define (assert-same-roots bbs procs blame)
+  (define root->proc (get-root-map procs))
+  
+  (define proc-roots 
+    (map 
+      (lambda (proc) 
+        `(,(proc-obj-name proc) : ,(proc-obj-root proc)))
+      procs))
+  
+  (for-each
+    (lambda (lbl)
+      (let ((proc (root->proc lbl)))
+        (when (not proc)
+          (error 
+            blame 
+            `(-- entry lbl : ,lbl is not in the list of procedure roots ,proc-roots)))))
+    (bbs-entry-lbls-nums bbs))
+  #t)
+
+(define (assert-all bbs procs blame)
+  (assert-same-roots bbs procs blame)
+  (assert-no-self-jump bbs procs blame))
 
 (define (bbs-purify bbs procs)
 
   (define purify? #t)
 
   (define (purify-step bbs0)
-    (let* ((bbs1 (bbs-remove-jump-cascades bbs0))
-           (bbs2 (bbs-remove-dead-code bbs1))
-           (bbs3 (bbs-remove-common-code bbs2))
-           (bbs4 (bbs-remove-useless-jumps bbs3)))
+    (let* ((bbs1 (bbs-remove-jump-cascades bbs0 procs))
+           (bbs2 (bbs-remove-dead-code bbs1 procs))
+           (bbs3 (bbs-remove-common-code bbs2 procs))
+           (bbs4 (bbs-remove-useless-jumps bbs3 procs)))
       (cons bbs2 bbs4)))
+
+  (define (purify-and-check-step bbs0)
+    (let ((bbs1 (bbs-remove-jump-cascades bbs0 procs)))
+      (assert-all bbs1 procs 'bbs-remove-jump-cascades)
+      (let ((bbs2 (bbs-remove-dead-code bbs1 procs)))
+        (assert-all bbs2 procs 'bbs-remove-dead-code)
+        (let ((bbs3 (bbs-remove-common-code bbs2 procs)))
+          (assert-all bbs3 procs 'bbs-remove-common-code)
+          (let ((bbs4 (bbs-remove-useless-jumps bbs3 procs)))
+            (assert-all bbs4 procs 'bbs-remove-useless-jumps)
+            (cons bbs2 bbs4))))))
 
   (if (not purify?)
 
       (let ((new-bbs (bbs-type-specialize bbs procs)))
         (bbs-determine-refs! new-bbs)
-        (bbs-order new-bbs))
+        (bbs-order new-bbs procs))
 
-      (let loop ((bbs0 (bbs-type-specialize (cdr (purify-step bbs)) procs)))
-        (let* ((bbs1-bbs2 (purify-step bbs0))
-               (bbs1 (car bbs1-bbs2))
-               (bbs2 (cdr bbs1-bbs2)))
-          (if (not (eq? bbs1 bbs2)) ;; iterate until code does not change
-              (loop bbs2)
-              (bbs-order bbs2))))))
+      (let* ((purified-bbs (cdr (purify-and-check-step bbs)))
+             (specialized-bbs (bbs-type-specialize purified-bbs procs)))
+        (assert-all specialized-bbs procs 'bbs-type-specialize)
+        (let loop ((bbs0 specialized-bbs))
+          (let* ((bbs1-bbs2 (purify-and-check-step bbs0))
+                 (bbs1 (car bbs1-bbs2))
+                 (bbs2 (cdr bbs1-bbs2)))
+            (if (not (eq? bbs1 bbs2)) ;; iterate until code does not change
+                (loop bbs2)
+                (let ((ordered-bbs (bbs-order bbs2 procs)))
+                  (assert-all ordered-bbs procs 'bbs-order)
+                  ordered-bbs)))))))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 ;; Step 1, Jump cascade removal:
 
-(define (bbs-remove-jump-cascades bbs)
+(define (bbs-remove-jump-cascades bbs bbs-procs)
 
   (let ((new-bbs (make-bbs))
         (changed? #f)
@@ -1274,29 +1355,6 @@
                                   (if last-jump/ret
                                       (add-ret-var2-to-frame new-frame)
                                       new-frame))
-                                 #;
-                                 (_ (if last-jump/ret
-                                        (begin
-                                          (println "@@@@@@@@@@@@@@@@@@@@")
-                                          (pp (varset-member? ret-var (frame-live new-frame)))
-                                          (println "slots:")
-                                          (for-each
-                                           (lambda (v)
-                                             (if v
-                                                 (pp (list (var-name v)))
-                                                 (pp '***)))
-                                           (frame-slots new-frame))
-                                          (println "regs:")
-                                          (for-each
-                                           (lambda (v)
-                                             (if v
-                                                 (pp (list (var-name v)))
-                                                 (pp '***)))
-                                           (frame-regs new-frame))
-                                          (pp (list fs new-fs))
-                                          (println (format-frame (gvm-instr-frame branch) #f 'combined '()))
-                                          (println (format-frame new-frame #f 'combined '()))
-                                          (set! show-locenv? #t))))
                                  (new-types (types-truncate
                                              (gvm-instr-types branch)
                                              new-frame)))
@@ -1453,7 +1511,7 @@
 
 ;; Step 2, Dead code removal:
 
-(define (bbs-remove-dead-code bbs)
+(define (bbs-remove-dead-code bbs bbs-procs)
 
   (let ((new-bbs (make-bbs))
         (work-list (queue-empty)))
@@ -1486,13 +1544,13 @@
 
 ;; Step 3, Common code removal:
 
-(define (bbs-remove-common-code bbs)
+(define (bbs-remove-common-code bbs bbs-procs)
   (let ((n (bbs-next-lbl-num bbs)))
     (if (> n 300) ;; if code is too large, don't optimize
         bbs
-        (bbs-remove-common-code-aux bbs))))
+        (bbs-remove-common-code-aux bbs bbs-procs))))
 
-(define (bbs-remove-common-code-aux bbs)
+(define (bbs-remove-common-code-aux bbs bbs-procs)
 
   (define tctx (make-tctx))
 
@@ -1905,13 +1963,21 @@
 
     (if changed?
 
-        (begin
+        (let ((root->proc (get-root-map bbs-procs)))
 
           ;; Reconstruct bbs
 
           (bbs-entry-lbls-nums-set!
-           new-bbs
-           (map replacement-lbl-num (bbs-entry-lbls-nums bbs)))
+            new-bbs
+            (map 
+              (lambda (lbl) 
+                (let ((new-lbl (replacement-lbl-num lbl))
+                      (proc (root->proc lbl)))
+                  (proc-obj-replace-root! proc (lambda (_) new-lbl))
+                  new-lbl)) 
+              (bbs-entry-lbls-nums bbs)))
+
+          (assert-all new-bbs bbs-procs 'bbs-remove-common-code-aux)
 
           (bbs-for-each-bb
            (lambda (bb)
@@ -1928,7 +1994,7 @@
 
 ;; Step 4, Useless jump removal:
 
-(define (bbs-remove-useless-jumps bbs)
+(define (bbs-remove-useless-jumps bbs bbs-procs)
 
   (let ((new-bbs (make-bbs))
         (changed? #f))
@@ -2006,7 +2072,7 @@
 
 ;; Step 5, Basic block set ordering:
 
-(define (bbs-order bbs)
+(define (bbs-order bbs bbs-procs)
 
   (let ((ordered-blocks (queue-empty))
         (left-to-schedule (stretchable-vector-copy (bbs-basic-blocks bbs))))
@@ -2149,7 +2215,8 @@
 
     (let ((new-bbs (make-bbs))
           (basic-blocks (make-stretchable-vector #f))
-          (lbl-map (make-stretchable-vector #f)))
+          (lbl-map (make-stretchable-vector #f))
+          (root->proc (get-root-map bbs-procs)))
 
       (define (replacement-lbl-num lbl)
         (or (stretchable-vector-ref lbl-map lbl) lbl))
@@ -2173,17 +2240,16 @@
               (loop (+ i 1)))))
 
       (bbs-entry-lbls-nums-set!
-       new-bbs
-       (map replacement-lbl-num (bbs-entry-lbls-nums bbs)))
+        new-bbs
+        (map 
+          (lambda (lbl)
+            (let ((new-lbl (replacement-lbl-num lbl))
+                  (proc (root->proc lbl)))
+              (proc-obj-replace-root! proc (lambda (_) new-lbl))
+              new-lbl)) 
+          (bbs-entry-lbls-nums bbs)))
 
       (bbs-determine-refs! new-bbs)
-
-;;      (set! new-bbs (bbs-type-analysis! new-bbs))
-
-;;      (bbs-determine-refs! new-bbs)
-
-;;      (bbs-dominators! new-bbs)
-
       new-bbs)))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -3284,7 +3350,7 @@
                           (make-lbl (reach* (lbl-num opnd)
                                             types-after)))
                         (jump-to-bbs-procs? 
-                          (make-lbl (reach* (car (proc-obj-roots opnd-val))
+                          (make-lbl (reach* (proc-obj-root opnd-val)
                                             types-after)))
                         (else opnd)))
                     (new-instr
@@ -3303,15 +3369,6 @@
                       (gvm-instr-comment-copy gvm-instr))))
 
                 (gvm-instr-types-set! new-instr types-after)
-                
-                ;;(when (and (obj? opnd) 
-                ;;           (proc-obj? (obj-val opnd))
-                ;;           (equal? "main" (proc-obj-name (obj-val opnd))))
-                ;;  (newline)
-                ;;  (write-gvm-instr new-instr '() (current-output-port) bb)
-                ;;  (newline)
-                ;;  (step))
-
                 new-instr)))))
 
         (let ((new-label-instr (walk-instr (bb-label-instr bb) types-before)))
@@ -3432,11 +3489,23 @@
     (let* ((entry-lbls (bbs-entry-lbls-nums bbs))
            (lst-entry-bb (map (lambda (lbl) (lbl-num->bb lbl bbs)) entry-lbls))
            (lst-entry-label-instr (map bb-label-instr lst-entry-bb))
-           (lst-types-before (map (lambda (entry-label) (generic-entry-frame-types (gvm-instr-frame entry-label))) lst-entry-label-instr)))
+           (lst-types-before (map (lambda (entry-label) (generic-entry-frame-types (gvm-instr-frame entry-label))) lst-entry-label-instr))
+           (old-bbs-roots (make-table)))
 
-      (bbs-entry-lbls-nums-set! new-bbs (map (lambda (entry-lbl types-before) (reach entry-lbl #f (make-bbvctx types-before))) entry-lbls lst-types-before))
+      ;; modify the roots of the procedures here
+      (let ((root->proc (get-root-map bbs-procs)))
+        (bbs-entry-lbls-nums-set! 
+          new-bbs 
+          (map 
+            (lambda (entry-lbl types-before) 
+              (let ((proc    (root->proc entry-lbl))
+                    (new-lbl (reach entry-lbl #f (make-bbvctx types-before))))
+                (table-set! old-bbs-roots new-lbl entry-lbl)
+                new-lbl))
+            entry-lbls 
+            lst-types-before)))
       (onrevive-many (bbs-entry-lbls-nums new-bbs))
-      
+
       ;; SBBV MAIN LOOP
       (let loop () 
         (let* ((task (queue-get! work-queue))
@@ -3464,12 +3533,17 @@
 
           (if (not (queue-empty? work-queue)) (loop))))
 
-      (bbs-entry-lbls-nums-set! 
-        new-bbs 
-        (map 
-          (lambda (lbl) (bbs-version-lbl-replacement-of bbs lbl)) 
-          (bbs-entry-lbls-nums new-bbs)))
-
+      (let ((root->proc (get-root-map bbs-procs)))
+        (bbs-entry-lbls-nums-set! 
+          new-bbs 
+          (map 
+            (lambda (lbl) 
+              (let ((new-lbl (bbs-version-lbl-replacement-of bbs lbl))
+                    (proc (root->proc 
+                      (table-ref old-bbs-roots lbl))))
+                (proc-obj-replace-root! proc (lambda (_) new-lbl))
+                new-lbl)) 
+            (bbs-entry-lbls-nums new-bbs))))
       (bbs-cleanup)))
 
   (define (decorate-cfg new-bbs)
@@ -3507,22 +3581,13 @@
      new-bbs))
 
   (define (finalize)
+    (define (replacement-lbl lbl)
+      (bbs-version-lbl-replacement-of bbs lbl))
 
     (bbs-for-each-bb
-     (lambda (bb)
-       (let* ((label (bb-label-instr bb))
-              (lbl (bb-lbl-num bb))
-              (lbl-kind (label-kind label))
-              (ctx-versions-map
-                  (or (and (eq? lbl-kind 'entry) 
-                           (label-entry-versions label)) 
-                      (and (eq? lbl-kind 'return)
-                           (label-return-versions label)))))
-        (if ctx-versions-map
-          (let ((bb-versions (table-ref (bbs-versions bbs) lbl #f)))
-            (table-set! ctx-versions-map bb-lbl-num bb-versions))
-          (bb-clone-replacing-lbls bb new-bbs (lambda (lbl) (bbs-version-lbl-replacement-of bbs lbl)) #f))))
-     new-bbs)
+      (lambda (bb)
+        (bb-clone-replacing-lbls bb new-bbs replacement-lbl #f))
+      new-bbs)
 
     (if track-version-history?
         (decorate-cfg new-bbs))
