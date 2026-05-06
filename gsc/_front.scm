@@ -1005,10 +1005,6 @@
         (if profile-with-statprof (statprof-end "./gsc-profile"))
 
         (step)
-        ;; shouldn't be needed anymor
-        ;; (cons main-proc
-        ;;       (reverse
-        ;;         (keep proc-obj-code const-procs)))
         all-procs))))
 
 (define *bb* '())
@@ -1216,10 +1212,7 @@
                                       (add-known-proc proc-info)
                                       (do-body)))
                   (do-body))
-
-              ;; TODO : see if the procedures are already handled by performing the bbv on the global bbs,
-              ;; then purifying here would be useless, we just need the first generated bbs
-              ;; (proc-obj-code-set! proc (bbs-purify *bbs* (list proc)))
+                  
               (proc-obj-code-set! proc *bbs*) 
               (proc-obj-root-set! proc (car (bbs-entry-lbls-nums *bbs*)))
 
