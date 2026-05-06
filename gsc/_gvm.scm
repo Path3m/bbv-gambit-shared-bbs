@@ -193,8 +193,7 @@
           standard
 
           ;; lbl of the basic bloc that must be kept even when not used in a globalized bbs, the actual roots of the procedure 
-          ;; if the bbs is globalized then the bbs roots and procedure roots might differ
-          ;; but if the bbs is the actual bbs of the procedure then they should be equal 
+          ;; if the bbs is globalized then : (member root (bbs-entry-lbls-nums code)) must hold true
           #!optional root) 
   (let ((proc-obj
           (vector
@@ -223,11 +222,9 @@
             standard
             #f ;; dead-end?
             ;; root is the label of the generic entry point in the bbs for the proc
-            (if (and root (not (null? root)))
-              root
-              (if code
-                (car (bbs-entry-lbls-nums code))
-                #f)))))
+            (if code
+              (car (bbs-entry-lbls-nums code))
+              root))))
     (proc-obj-specialize-set! proc-obj (lambda (env call) call))
     proc-obj))
 
@@ -2477,6 +2474,123 @@
             'cfg-bb-info
             (list (cons 'info (string-concatenate doms)))))))
    bbs))
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;
+;; Reachability analysis
+;; ---------------------
+(define-type sub-bbs
+  bbs
+  procs
+  roots
+  bb-lbls)
+
+(define (make-bbs-partition bbs bbs-procs)
+  (define root->proc (get-root-map bbs-procs))
+  (define bb-to-sub-bbs (make-table))
+  (define roots-to-sub-bbs (make-table))
+  (define sub-bbs-vector #f)
+
+  (define partition-id 0)
+
+  (define (get-new-partition-id!)
+    (let ((new-id partition-id))
+      (set! partition-id (+ 1 partition-id))
+      new-id))
+
+  (define (get-all-successors bb)
+    (let ((jump-ret (bb-jump-return bb))
+          (direct-successors (bb-successors bb)))
+      (if (null? jump-ret)
+        direct-successors
+        (cons (car jump-ret) direct-successors))))
+
+  (define (dfs-fill-bb-to-sub-bbs! current-root bb-lbl)
+    (let* ((roots? (table-ref bb-to-sub-bbs bb-lbl #f))
+           (new-roots (if roots?
+                          (and (not (= (car roots?) current-root))
+                               (cons current-root roots?))
+                          (list current-root))))
+      (when new-roots
+        (table-set! bb-to-sub-bbs bb-lbl new-roots)
+        (map
+          (lambda (lbl) (dfs-fill-bb-to-sub-bbs! current-root lbl))
+          (get-all-successors (lbl-num->bb bb-lbl bbs))))))
+  
+  ;; are roots of the sub bbs the blocks which have a parent that
+  ;; is not in the sub-bbs
+  (define (fill-sub-bbs-roots! sub-bbs-id sub-bbs)
+    (let loop-bb ((sub-roots '())
+                  (bb-lst (sub-bbs-bb-lbls sub-bbs)))
+      (if (pair? bb-lst)
+          (let ((bb-parents (bb-precedents (lbl-num->bb (car bb-lst) bbs))))
+            (if (null? bb-parents)
+              (loop-bb (cons (car bb-lst) sub-roots) (cdr bb-lst))
+              (let loop-parent ((parents bb-parents))
+                (if (pair? parents)
+                  (let ((parent-sub-bbs-id (table-ref bb-to-sub-bbs (car parents))))
+                    (if (= sub-bbs-id parent-sub-bbs-id)
+                      (loop-parent (cdr parents))
+                      (loop-bb (cons (car bb-lst) sub-roots) (cdr bb-lst))))
+                  (loop-bb sub-roots (cdr bb-lst))))))
+          (sub-bbs-roots-set! sub-bbs sub-roots))))
+
+  (for-each
+    (lambda (root-lbl)
+      (dfs-fill-bb-to-sub-bbs! root-lbl root-lbl))
+    (bbs-entry-lbls-nums bbs))
+  
+  (table-for-each
+    (lambda (lbl roots)
+      (let ((id-sub-bbs (table-ref roots-to-sub-bbs roots #f))) 
+        (if (not id-sub-bbs)
+          (let ((new-id (get-new-partition-id!)))
+            (table-set! roots-to-sub-bbs roots 
+              (cons new-id 
+                    (make-sub-bbs 
+                      bbs
+                      (map root->proc roots)
+                      #f
+                      (list lbl))))
+            (table-set! bb-to-sub-bbs lbl new-id))
+          (let ((id (car id-sub-bbs))
+                (sub-bbs (cdr id-sub-bbs)))
+            (sub-bbs-bb-lbls-set! sub-bbs (cons lbl (sub-bbs-bb-lbls sub-bbs)))
+            (table-set! bb-to-sub-bbs lbl id)))))
+    bb-to-sub-bbs)
+
+  (set! sub-bbs-vector (make-vector partition-id))
+
+  (table-for-each
+    (lambda (roots id-sub-bbs)
+      (let ((id (car id-sub-bbs))
+            (sub-bbs (cdr id-sub-bbs)))
+        (fill-sub-bbs-roots! id sub-bbs)
+        (vector-set! sub-bbs-vector id sub-bbs)))
+    roots-to-sub-bbs)
+    
+  (cons sub-bbs-vector bb-to-sub-bbs))
+
+(define (pp-bbs-partition bbs-part)
+  (let loop ((i 0))
+    (if (< i (vector-length (car bbs-part)))
+      (let ((sub-bbs (vector-ref (car bbs-part) i)))
+        (pp `(,i
+          proc-roots: ,(map proc-obj-name (sub-bbs-procs sub-bbs))
+          roots: ,(sub-bbs-roots sub-bbs)
+          blocks: ,(sub-bbs-bb-lbls sub-bbs)))
+        (loop (+ i 1)))))
+  
+  (table-for-each
+    (lambda (bb-lbl id)
+      (pp `(block: ,bb-lbl in partition: ,id)))
+    (cdr bbs-part)))
+
+(define (lbl-num->sub-bbs lbl bbs-part)
+  (let ((sub-bbs-id (table-ref (cdr bbs-part) lbl #f)))
+    (if sub-bbs-id
+      (vector-ref (car bbs-part) lbl)
+      (error lbl "-- is not a label in the bbs partition"))))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 ;;
@@ -5101,11 +5215,6 @@
                                 targ-bbs
                                 targ-lbl)))))
 
-              ;; TODO : 
-              ;; - 'reference?' returns a PAIR of (entry-lbl . bbs)
-              ;; - if modified to retune a PAIR of (LIST entry-lbl . bbs)
-              ;;   then all the usage of 'reference?' must be handled accordingly
-              ;; - will return a list of references rather than a PAIR of (LIST . bbs)
               (define (reference? x)
                 ;; look where x is referenced
                 (let ((info (table-ref proc-tbl x #f)))
