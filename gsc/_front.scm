@@ -750,7 +750,7 @@
         (define (replace-lbl lbl) (+ lbl-offset lbl))
 
         (let ((proc-bbs (proc-obj-code proc))
-              (old-proc-root-lbl (proc-obj-root proc)))
+              (old-proc-root-lbl (proc-obj-entry-lbl proc)))
 
           ;; adding the basic blocks renumbered correctly
           (bbs-for-each-bb
@@ -764,7 +764,7 @@
           ;; adding the root of the procedure to the roots of the bbs
           (let ((new-proc-root-lbl (replace-lbl old-proc-root-lbl)))
             (bbs-entry-lbls-nums-set! global-bbs (cons new-proc-root-lbl (bbs-entry-lbls-nums global-bbs)))
-            (proc-obj-root-set! proc new-proc-root-lbl))
+            (proc-obj-entry-lbl-set! proc new-proc-root-lbl))
 
           (set! lbl-offset (+ lbl-offset (bbs-next-lbl-num proc-bbs)))))
       proc-lst)
@@ -981,7 +981,7 @@
       ;; what changes are made between the versionning global and the versionning local ?
       ;;(proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
       (proc-obj-code-set! main-proc *bbs*)
-      (proc-obj-root-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
+      (proc-obj-entry-lbl-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
 
       (let ((all-procs (cons main-proc const-procs)))
         (set! *bbs* (procs-bbs-union! all-procs))
@@ -1004,7 +1004,7 @@
 
         (if profile-with-statprof (statprof-end "./gsc-profile"))
 
-        (step)
+        
         all-procs))))
 
 (define *bb* '())
@@ -1214,7 +1214,7 @@
                   (do-body))
                   
               (proc-obj-code-set! proc *bbs*) 
-              (proc-obj-root-set! proc (car (bbs-entry-lbls-nums *bbs*)))
+              (proc-obj-entry-lbl-set! proc (car (bbs-entry-lbls-nums *bbs*)))
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)

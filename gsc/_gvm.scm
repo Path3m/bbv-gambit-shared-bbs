@@ -192,9 +192,8 @@
           type
           standard
 
-          ;; lbl of the basic bloc that must be kept even when not used in a globalized bbs, the actual roots of the procedure 
-          ;; if the bbs is globalized then : (member root (bbs-entry-lbls-nums code)) must hold true
-          #!optional root) 
+          ;; entry-lbl of the procedure in its bbs
+          #!optional entry-lbl)
   (let ((proc-obj
           (vector
             proc-obj-tag
@@ -221,10 +220,10 @@
             type
             standard
             #f ;; dead-end?
-            ;; root is the label of the generic entry point in the bbs for the proc
-            (if code
+            ;; entry-lbl is the label of the generic entry point in the bbs for the proc
+            (if (and code (bbs? code))
               (car (bbs-entry-lbls-nums code))
-              root))))
+              entry-lbl))))
     (proc-obj-specialize-set! proc-obj (lambda (env call) call))
     proc-obj))
 
@@ -259,7 +258,7 @@
 (define (proc-obj-type obj)                   (vector-ref obj 21))
 (define (proc-obj-standard obj)               (vector-ref obj 22))
 (define (proc-obj-dead-end? obj)              (vector-ref obj 23))
-(define (proc-obj-root obj)                   (vector-ref obj 24))
+(define (proc-obj-entry-lbl obj)              (vector-ref obj 24))
 
 (define (proc-obj-name-set! obj x)            (vector-set! obj 1 x))
 (define (proc-obj-c-name-set! obj x)          (vector-set! obj 2 x))
@@ -284,17 +283,17 @@
 (define (proc-obj-type-set! obj x)            (vector-set! obj 21 x))
 (define (proc-obj-standard-set! obj x)        (vector-set! obj 22 x))
 (define (proc-obj-dead-end?-set! obj x)       (vector-set! obj 23 x))
-(define (proc-obj-root-set! obj root)         (vector-set! obj 24 root))
+(define (proc-obj-entry-lbl-set! obj entry-lbl) (vector-set! obj 24 entry-lbl))
 
-(define (proc-obj-replace-root! obj replace-root) 
-  (proc-obj-root-set! obj (replace-root (proc-obj-root obj))))
+(define (proc-obj-replace-entry-lbl! obj replace-entry-lbl) 
+  (proc-obj-entry-lbl-set! obj (replace-entry-lbl (proc-obj-entry-lbl obj))))
 
-(define (get-root-map procs)
+(define (get-entry-lbl-map procs)
   (define mapping (make-table))
   
   (for-each
     (lambda (proc)
-      (table-set! mapping (proc-obj-root proc) proc))
+      (table-set! mapping (proc-obj-entry-lbl proc) proc))
     procs)
   
   (lambda (lbl)
@@ -1084,17 +1083,17 @@
   #t)
 
 (define (assert-same-roots bbs procs blame)
-  (define root->proc (get-root-map procs))
+  (define entry-lbl->proc (get-entry-lbl-map procs))
   
   (define proc-roots 
     (map 
       (lambda (proc) 
-        `(,(proc-obj-name proc) : ,(proc-obj-root proc)))
+        `(,(proc-obj-name proc) : ,(proc-obj-entry-lbl proc)))
       procs))
   
   (for-each
     (lambda (lbl)
-      (let ((proc (root->proc lbl)))
+      (let ((proc (entry-lbl->proc lbl)))
         (when (not proc)
           (error 
             blame 
@@ -1960,7 +1959,7 @@
 
     (if changed?
 
-        (let ((root->proc (get-root-map bbs-procs)))
+        (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
 
           ;; Reconstruct bbs
 
@@ -1969,8 +1968,8 @@
             (map 
               (lambda (lbl) 
                 (let ((new-lbl (replacement-lbl-num lbl))
-                      (proc (root->proc lbl)))
-                  (proc-obj-replace-root! proc (lambda (_) new-lbl))
+                      (proc (entry-lbl->proc lbl)))
+                  (proc-obj-replace-entry-lbl! proc (lambda (_) new-lbl))
                   new-lbl)) 
               (bbs-entry-lbls-nums bbs)))
 
@@ -2213,7 +2212,7 @@
     (let ((new-bbs (make-bbs))
           (basic-blocks (make-stretchable-vector #f))
           (lbl-map (make-stretchable-vector #f))
-          (root->proc (get-root-map bbs-procs)))
+          (entry-lbl->proc (get-entry-lbl-map bbs-procs)))
 
       (define (replacement-lbl-num lbl)
         (or (stretchable-vector-ref lbl-map lbl) lbl))
@@ -2241,8 +2240,8 @@
         (map 
           (lambda (lbl)
             (let ((new-lbl (replacement-lbl-num lbl))
-                  (proc (root->proc lbl)))
-              (proc-obj-replace-root! proc (lambda (_) new-lbl))
+                  (proc (entry-lbl->proc lbl)))
+              (proc-obj-replace-entry-lbl! proc (lambda (_) new-lbl))
               new-lbl)) 
           (bbs-entry-lbls-nums bbs)))
 
@@ -2486,7 +2485,7 @@
   bb-lbls)
 
 (define (make-bbs-partition bbs bbs-procs)
-  (define root->proc (get-root-map bbs-procs))
+  (define entry-lbl->proc (get-entry-lbl-map bbs-procs))
   (define bb-to-sub-bbs (make-table))
   (define roots-to-sub-bbs (make-table))
   (define sub-bbs-vector #f)
@@ -2549,7 +2548,7 @@
               (cons new-id 
                     (make-sub-bbs 
                       bbs
-                      (map root->proc roots)
+                      (map entry-lbl->proc roots)
                       #f
                       (list lbl))))
             (table-set! bb-to-sub-bbs lbl new-id))
@@ -3464,7 +3463,7 @@
                           (make-lbl (reach* (lbl-num opnd)
                                             types-after)))
                         (jump-to-bbs-procs? 
-                          (make-lbl (reach* (proc-obj-root opnd-val)
+                          (make-lbl (reach* (proc-obj-entry-lbl opnd-val)
                                             types-after)))
                         (else opnd)))
                     (new-instr
@@ -3607,12 +3606,12 @@
            (old-bbs-roots (make-table)))
 
       ;; modify the roots of the procedures here
-      (let ((root->proc (get-root-map bbs-procs)))
+      (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
         (bbs-entry-lbls-nums-set! 
           new-bbs 
           (map 
             (lambda (entry-lbl types-before) 
-              (let ((proc    (root->proc entry-lbl))
+              (let ((proc    (entry-lbl->proc entry-lbl))
                     (new-lbl (reach entry-lbl #f (make-bbvctx types-before))))
                 (table-set! old-bbs-roots new-lbl entry-lbl)
                 new-lbl))
@@ -3647,15 +3646,15 @@
 
           (if (not (queue-empty? work-queue)) (loop))))
 
-      (let ((root->proc (get-root-map bbs-procs)))
+      (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
         (bbs-entry-lbls-nums-set! 
           new-bbs 
           (map 
             (lambda (lbl) 
               (let ((new-lbl (bbs-version-lbl-replacement-of bbs lbl))
-                    (proc (root->proc 
+                    (proc (entry-lbl->proc 
                       (table-ref old-bbs-roots lbl))))
-                (proc-obj-replace-root! proc (lambda (_) new-lbl))
+                (proc-obj-replace-entry-lbl! proc (lambda (_) new-lbl))
                 new-lbl)) 
             (bbs-entry-lbls-nums new-bbs))))
       (bbs-cleanup)))
@@ -4824,12 +4823,12 @@
 
 (define (virtual.dump-gvm procs port)
   (define dumped-bbs (make-table))
-  (define root->proc (get-root-map procs))
+  (define entry-lbl->proc (get-entry-lbl-map procs))
 
   (define (gvm-instr->proc gvm-instr) 
     (let ((lbl-num  (and (eq? 'label (gvm-instr-kind gvm-instr))
                          (label-lbl-num gvm-instr))))
-      (root->proc lbl-num)))
+      (entry-lbl->proc lbl-num)))
 
   (define (dump-proc p)
 
