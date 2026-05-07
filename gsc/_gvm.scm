@@ -288,16 +288,24 @@
 (define (proc-obj-replace-entry-lbl! obj replace-entry-lbl) 
   (proc-obj-entry-lbl-set! obj (replace-entry-lbl (proc-obj-entry-lbl obj))))
 
-(define (get-entry-lbl-map procs)
-  (define mapping (make-table))
+(define (make-code-and-entry-lbl-map-to-proc procs)
+  (define code-to-entry-lbls (make-table))
   
   (for-each
     (lambda (proc)
-      (table-set! mapping (proc-obj-entry-lbl proc) proc))
+      (let* ((code (proc-obj-code proc))
+             (entry-lbls-to-proc (table-ref code-to-entry-lbls code #f)))
+        (if entry-lbls-to-proc
+          (table-set! entry-lbls-to-proc (proc-obj-entry-lbl proc) proc)
+          (let ((new-entry-lbls-to-proc (make-table)))
+            (table-set! new-entry-lbls-to-proc (proc-obj-entry-lbl proc) proc)
+            (table-set! code-to-entry-lbls code new-entry-lbls-to-proc)))))
     procs)
   
-  (lambda (lbl)
-    (table-ref mapping lbl #f)))
+  (lambda (code lbl)
+    (let ((entry-lbls-to-proc (table-ref code-to-entry-lbls code #f)))
+      (and entry-lbls-to-proc
+           (table-ref entry-lbls-to-proc lbl #f)))))
 
 (define (make-pattern nb-parms nb-opts nb-keys rest?)
   (let* ((max-pos-args (- nb-parms nb-keys (if rest? 1 0)))
@@ -1083,7 +1091,8 @@
   #t)
 
 (define (assert-same-roots bbs procs blame)
-  (define entry-lbl->proc (get-entry-lbl-map procs))
+  (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc procs)) 
+  (define entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car procs)) lbl)))
   
   (define proc-roots 
     (map 
@@ -1116,28 +1125,17 @@
            (bbs4 (bbs-remove-useless-jumps bbs3 procs)))
       (cons bbs2 bbs4)))
 
-  (define (purify-and-check-step bbs0)
-    (let ((bbs1 (bbs-remove-jump-cascades bbs0 procs)))
-      (assert-all bbs1 procs 'bbs-remove-jump-cascades)
-      (let ((bbs2 (bbs-remove-dead-code bbs1 procs)))
-        (assert-all bbs2 procs 'bbs-remove-dead-code)
-        (let ((bbs3 (bbs-remove-common-code bbs2 procs)))
-          (assert-all bbs3 procs 'bbs-remove-common-code)
-          (let ((bbs4 (bbs-remove-useless-jumps bbs3 procs)))
-            (assert-all bbs4 procs 'bbs-remove-useless-jumps)
-            (cons bbs2 bbs4))))))
-
   (if (not purify?)
 
       (let ((new-bbs (bbs-type-specialize bbs procs)))
         (bbs-determine-refs! new-bbs)
         (bbs-order new-bbs procs))
 
-      (let* ((purified-bbs (cdr (purify-and-check-step bbs)))
+      (let* ((purified-bbs (cdr (purify-step bbs)))
              (specialized-bbs (bbs-type-specialize purified-bbs procs)))
         (assert-all specialized-bbs procs 'bbs-type-specialize)
         (let loop ((bbs0 specialized-bbs))
-          (let* ((bbs1-bbs2 (purify-and-check-step bbs0))
+          (let* ((bbs1-bbs2 (purify-step bbs0))
                  (bbs1 (car bbs1-bbs2))
                  (bbs2 (cdr bbs1-bbs2)))
             (if (not (eq? bbs1 bbs2)) ;; iterate until code does not change
@@ -1959,7 +1957,8 @@
 
     (if changed?
 
-        (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
+        (let* ((code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
+               (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
 
           ;; Reconstruct bbs
 
@@ -2209,10 +2208,11 @@
         (schedule-from (remove-bb! (lbl-num->bb lbl bbs))))
       (bbs-entry-lbls-nums bbs))
 
-    (let ((new-bbs (make-bbs))
-          (basic-blocks (make-stretchable-vector #f))
-          (lbl-map (make-stretchable-vector #f))
-          (entry-lbl->proc (get-entry-lbl-map bbs-procs)))
+    (let* ((new-bbs (make-bbs))
+           (basic-blocks (make-stretchable-vector #f))
+           (lbl-map (make-stretchable-vector #f))
+           (code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
+           (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
 
       (define (replacement-lbl-num lbl)
         (or (stretchable-vector-ref lbl-map lbl) lbl))
@@ -2485,7 +2485,9 @@
   bb-lbls)
 
 (define (make-bbs-partition bbs bbs-procs)
-  (define entry-lbl->proc (get-entry-lbl-map bbs-procs))
+  (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs)) 
+  (define entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc bbs lbl)))
+  
   (define bb-to-sub-bbs (make-table))
   (define roots-to-sub-bbs (make-table))
   (define sub-bbs-vector #f)
@@ -3603,20 +3605,21 @@
            (lst-entry-bb (map (lambda (lbl) (lbl-num->bb lbl bbs)) entry-lbls))
            (lst-entry-label-instr (map bb-label-instr lst-entry-bb))
            (lst-types-before (map (lambda (entry-label) (generic-entry-frame-types (gvm-instr-frame entry-label))) lst-entry-label-instr))
-           (old-bbs-roots (make-table)))
+           (old-bbs-roots (make-table))
+           (code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
+           (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
 
       ;; modify the roots of the procedures here
-      (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
-        (bbs-entry-lbls-nums-set! 
-          new-bbs 
-          (map 
-            (lambda (entry-lbl types-before) 
-              (let ((proc    (entry-lbl->proc entry-lbl))
-                    (new-lbl (reach entry-lbl #f (make-bbvctx types-before))))
-                (table-set! old-bbs-roots new-lbl entry-lbl)
-                new-lbl))
-            entry-lbls 
-            lst-types-before)))
+      (bbs-entry-lbls-nums-set! 
+        new-bbs 
+        (map 
+          (lambda (entry-lbl types-before) 
+            (let ((proc    (entry-lbl->proc entry-lbl))
+                  (new-lbl (reach entry-lbl #f (make-bbvctx types-before))))
+              (table-set! old-bbs-roots new-lbl entry-lbl)
+              new-lbl))
+          entry-lbls 
+          lst-types-before))
       (onrevive-many (bbs-entry-lbls-nums new-bbs))
 
       ;; SBBV MAIN LOOP
@@ -3646,7 +3649,6 @@
 
           (if (not (queue-empty? work-queue)) (loop))))
 
-      (let ((entry-lbl->proc (get-entry-lbl-map bbs-procs)))
         (bbs-entry-lbls-nums-set! 
           new-bbs 
           (map 
@@ -3656,7 +3658,7 @@
                       (table-ref old-bbs-roots lbl))))
                 (proc-obj-replace-entry-lbl! proc (lambda (_) new-lbl))
                 new-lbl)) 
-            (bbs-entry-lbls-nums new-bbs))))
+            (bbs-entry-lbls-nums new-bbs)))
       (bbs-cleanup)))
 
   (define (decorate-cfg new-bbs)
@@ -4823,12 +4825,7 @@
 
 (define (virtual.dump-gvm procs port)
   (define dumped-bbs (make-table))
-  (define entry-lbl->proc (get-entry-lbl-map procs))
-
-  (define (gvm-instr->proc gvm-instr) 
-    (let ((lbl-num  (and (eq? 'label (gvm-instr-kind gvm-instr))
-                         (label-lbl-num gvm-instr))))
-      (entry-lbl->proc lbl-num)))
+  (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc procs))
 
   (define (dump-proc p)
 
@@ -4842,17 +4839,6 @@
                     (display "sn=" port)
                     (display (code-slots-needed code) port)
                     (display " | " port)))
-
-              (let ((proc (gvm-instr->proc gvm-instr)))
-                (when proc
-                  (newline port)
-                  (display "**** Entry of " port)
-                  (if (proc-obj-primitive? proc)
-                      (display "#<primitive " port)
-                      (display "#<procedure " port))
-                  (write (string->canonical-symbol (proc-obj-name proc)) port)
-                  (display "> =" port)
-                  (newline port)))
 
               (write-gvm-instr gvm-instr '() port (code-bb code))
               (newline port)))))
@@ -4890,6 +4876,19 @@
                                 (write filename port)))
                           (newline port)))
 
+                    (let ((gvm-instr (code-gvm-instr code)))
+                      (if (eq? (gvm-instr-kind gvm-instr) 'label)
+                        (let ((proc (code-entry-lbl->proc x (label-lbl-num gvm-instr))))
+                          (when proc
+                            (newline port)
+                            (display "**** Entry of " port)
+                            (if (proc-obj-primitive? proc)
+                                (display "#<primitive " port)
+                                (display "#<procedure " port))
+                            (write (string->canonical-symbol (proc-obj-name proc)) port)
+                            (display "> =" port)
+                            (newline port)))))
+                    
                     (dump-code code)
                     (loop (cdr l) filename line))
                   (begin

@@ -983,12 +983,19 @@
       (proc-obj-code-set! main-proc *bbs*)
       (proc-obj-entry-lbl-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
 
-      (let ((all-procs (cons main-proc const-procs)))
-        (set! *bbs* (procs-bbs-union! all-procs))
-        (let ((glb-bbs-purified (bbs-purify *bbs* all-procs)))
+      (let  ((c-procs 
+                (keep
+                  (lambda (proc) (not (bbs? (proc-obj-code proc)))) 
+                  const-procs))
+             (scheme-procs (cons main-proc 
+                                 (keep
+                                    (lambda (proc) (bbs? (proc-obj-code proc))) 
+                                    const-procs))))
+        (set! *bbs* (procs-bbs-union! scheme-procs))
+        (let ((glb-bbs-purified (bbs-purify *bbs* scheme-procs)))
           (for-each 
             (lambda (proc) (proc-obj-code-set! proc glb-bbs-purified))
-            all-procs))
+            scheme-procs))
 
         (set! *bb* '())
         (set! *bbs* '())
@@ -1004,8 +1011,8 @@
 
         (if profile-with-statprof (statprof-end "./gsc-profile"))
 
-        
-        all-procs))))
+        (step)
+        (append scheme-procs c-procs)))))
 
 (define *bb* '())
 (define *bbs* '())
@@ -1204,7 +1211,7 @@
                         (loop))))
                 (trace-unindent info-port))
 
-              (bbs-entry-lbl-num-set! *bbs* entry-lbl-num)
+              (bbs-entry-lbls-nums-set! *bbs* (list entry-lbl-num))
 
               (if (constant-var? var)
                   (let-constant-var var (make-lbl entry-lbl-num)
@@ -1214,7 +1221,7 @@
                   (do-body))
                   
               (proc-obj-code-set! proc *bbs*) 
-              (proc-obj-entry-lbl-set! proc (car (bbs-entry-lbls-nums *bbs*)))
+              (proc-obj-entry-lbl-set! proc entry-lbl-num)
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)
