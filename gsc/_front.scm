@@ -723,6 +723,8 @@
 ;; take a list of proc object, create a global bbs with all procedure in the list
 ;; pointing toward the bbs, the global bbs contains all the blocks in the bbs of the 
 ;; procedures, numbered correctly
+(define allow-globalized-bbs #f)
+
 (define (procs-bbs-union! proc-lst)
   ;; TODO :
   ;; - ensure that if new version of the root are generated, the root stays the version of the entry point with the most general context
@@ -770,6 +772,7 @@
       proc-lst)
 
     (bbs-next-lbl-num-set! global-bbs (+ lbl-offset 1))
+    (for-each (lambda (proc) (proc-obj-code-set! proc global-bbs)) proc-lst)
     global-bbs))
 
 ;; tries to find a procedure that doesn't referenced the same 
@@ -980,8 +983,8 @@
       ;; TODO ; should be useless to perform bbs-purify here, we could only have an assignement ?
       ;; what changes are made between the versionning global and the versionning local ?
       ;;(proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
-      (proc-obj-code-set! main-proc *bbs*)
       (proc-obj-entry-lbl-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
+      (proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
 
       (let  ((c-procs 
                 (keep
@@ -991,11 +994,14 @@
                                  (keep
                                     (lambda (proc) (bbs? (proc-obj-code proc))) 
                                     const-procs))))
-        (set! *bbs* (procs-bbs-union! scheme-procs))
-        (let ((glb-bbs-purified (bbs-purify *bbs* scheme-procs)))
-          (for-each 
-            (lambda (proc) (proc-obj-code-set! proc glb-bbs-purified))
-            scheme-procs))
+        
+        (if allow-globalized-bbs
+          (begin
+            (set! *bbs* (procs-bbs-union! scheme-procs))
+            (let ((glb-bbs-purified (bbs-purify *bbs* scheme-procs)))
+              (for-each 
+                (lambda (proc) (proc-obj-code-set! proc glb-bbs-purified))
+                scheme-procs))))
 
         (set! *bb* '())
         (set! *bbs* '())
@@ -1010,8 +1016,7 @@
         (clear-context)
 
         (if profile-with-statprof (statprof-end "./gsc-profile"))
-
-        (step)
+        
         (append scheme-procs c-procs)))))
 
 (define *bb* '())
@@ -1220,8 +1225,8 @@
                                       (do-body)))
                   (do-body))
                   
-              (proc-obj-code-set! proc *bbs*) 
               (proc-obj-entry-lbl-set! proc entry-lbl-num)
+              (proc-obj-code-set! proc (bbs-purify *bbs* (list proc))) 
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)

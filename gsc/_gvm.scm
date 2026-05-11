@@ -289,21 +289,25 @@
   (proc-obj-entry-lbl-set! obj (replace-entry-lbl (proc-obj-entry-lbl obj))))
 
 (define (make-code-and-entry-lbl-map-to-proc procs)
-  (define code-to-entry-lbls (make-table))
-  
+  (define code-elbl-to-proc (make-table 'test: eq?))
+
   (for-each
     (lambda (proc)
-      (let* ((code (proc-obj-code proc))
-             (entry-lbls-to-proc (table-ref code-to-entry-lbls code #f)))
+      (let* ((code-obj (proc-obj-code proc))
+             (entry-lbls-to-proc (table-ref code-elbl-to-proc code-obj #f)))
         (if entry-lbls-to-proc
           (table-set! entry-lbls-to-proc (proc-obj-entry-lbl proc) proc)
           (let ((new-entry-lbls-to-proc (make-table)))
+            ;; need to force the evaluation of the eq?-hash, 
+            ;; or else every code-obj object will be mapped
+            ;; to the same table entry
+            (eq?-hash code-obj)
             (table-set! new-entry-lbls-to-proc (proc-obj-entry-lbl proc) proc)
-            (table-set! code-to-entry-lbls code new-entry-lbls-to-proc)))))
+            (table-set! code-elbl-to-proc code-obj new-entry-lbls-to-proc)))))
     procs)
-  
-  (lambda (code lbl)
-    (let ((entry-lbls-to-proc (table-ref code-to-entry-lbls code #f)))
+
+  (lambda (code-obj lbl)
+    (let ((entry-lbls-to-proc (table-ref code-elbl-to-proc code-obj #f)))
       (and entry-lbls-to-proc
            (table-ref entry-lbls-to-proc lbl #f)))))
 
@@ -4842,7 +4846,7 @@
 
               (write-gvm-instr gvm-instr '() port (code-bb code))
               (newline port)))))
-
+    
     (let ((x (proc-obj-code p)))
       (if (bbs? x)
 
@@ -4881,7 +4885,11 @@
                         (let ((proc (code-entry-lbl->proc x (label-lbl-num gvm-instr))))
                           (when proc
                             (newline port)
-                            (display "**** Entry of " port)
+                            (display "**** " port)
+
+                            (if allow-globalized-bbs
+                              (display "Entry " port))
+
                             (if (proc-obj-primitive? proc)
                                 (display "#<primitive " port)
                                 (display "#<procedure " port))
@@ -4896,6 +4904,13 @@
                     (table-set! dumped-bbs x #t)))))
 
           (begin
+            (display "**** " port)
+            (if (proc-obj-primitive? p)
+                (display "#<primitive " port)
+                (display "#<procedure " port))
+            (write (string->canonical-symbol (proc-obj-name p)) port)
+            (display "> =" port)
+            (newline port)
             (display "C procedure of arity " port)
             (display (c-proc-arity x) port)
             (display " and body:" port)
