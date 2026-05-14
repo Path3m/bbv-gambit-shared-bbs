@@ -353,7 +353,7 @@
       (targ-use-prc proc #t))
 
     (if (not targ-tree-shake?)
-        (for-each (lambda (proc) (targ-use-prc proc #t)) (cdr procs)))
+        (for-each (lambda (proc) (targ-use-prc proc #t)) (cdr procs))) ;; add the procedure to the targ-prc-objs-to-scan queue
 
     ; scan and convert each procedure
 
@@ -361,6 +361,14 @@
       (begin
         (display "Dumping:" targ-info-port)
         (newline targ-info-port)))
+
+    ;; for each bbs, registering its layout
+    (if allow-globalized-bbs
+      (begin
+        (table-for-each
+          (lambda (bbs procs)
+            (build-bbs-layout bbs procs))
+          (make-bbs-to-proc-mapping procs))))
 
     (let loop ()
       (if (not (queue-empty? targ-prc-objs-to-scan))
@@ -414,6 +422,17 @@
 (define targ-prc-objs-seen #f)    ; table of procedure objects seen
 (define targ-prc-objs-to-scan #f) ; queue of procedure objects remaining to scan
 
+;; If globalized bbs is allowed we need to know about the shared zone of code,
+;; and in which host to place the code of those zone.
+;; Several choices could be made, the optimal choice being to put the code of the
+;; shared zone in the host that use it the most, but to determine host-wise the usage
+;; of the shared code is not trivial.
+;; Hence we begin by putting the code of the shared zone into the host of the first procedure
+;; that reaches this shared zone. Every other procedure will have to replace in their code 
+;; the jumps to the shared zone by jumps to the host of the shared zone.   
+(define targ-bbs-layouts #f)
+(define targ-host-shared-zones #f)
+
 (define targ-module-rd-res #f) ; set of resources read from
 (define targ-module-wr-res #f) ; set of resources written to
 
@@ -441,6 +460,9 @@
   (set! targ-fr-cell #f)
   (set! targ-sharing-table    (make-table))
   (set! targ-unique-name-table (make-table))
+
+  (set! targ-bbs-layouts (make-table 'test: eq?))
+  (set! targ-host-shared-zones (make-table 'test: eq?))
   #f)
 
 (define (targ-heap-end!)
@@ -460,7 +482,344 @@
   (set! targ-fr-cell #f)
   (set! targ-sharing-table #f)
   (set! targ-unique-name-table #f)
+
+  (set! targ-bbs-layouts #f)
+  (set! targ-host-shared-zones #f)
   #f)
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;
+;; Zone of code and shared code region
+;; --------------------------------------------
+;; A region of code is a set of basic block that can be reached from the 
+;; exact same set of procedure entry block when traversing the cfg
+;; A code region is said to be shared when there are at least two procedures 
+;; where you can reach a block in that region from an entry block of one of the procedure
+(define-type zone
+  procs
+  bb-lbls
+  code-lst
+  host ;; procedure that will host the code of the shared zone
+  host-entries ;; mapping from bb -> other host that make a jump to that bb
+  host-exits ;; mapping from bb -> other host that is jumped to from that bb
+  )
+
+(define (zone-name obj)
+  (let ((procs (zone-procs obj)))
+    (if (null? (cdr procs)) ;; zone is the code reachable from only one procedure
+      (proc-obj-name (car procs))
+      (string-concatenate 
+        (cons
+          "code-shared-by___"
+          (map 
+            (lambda (proc)
+              (string-concatenate (list (proc-obj-name proc) "___")))
+            procs))))))
+
+(define (shared-zone? obj)
+  (and (zone? obj)
+       (pair? (cdr (zone-procs obj))))) ;; at least 2 element in the procs list
+
+(define (shared-bbs? obj)
+  (and (bbs? obj)
+       (pair? (cdr (bbs-entry-lbls-nums obj))))) ; at least 2 entry labels
+
+(define (zone-global-code obj)
+  (proc-obj-code (car (zone-procs obj))))
+
+(define procedure-for-chosing-host 0)
+(define chose-host!
+  (case procedure-for-chosing-host
+    ((0) ;; host will be the first procedure that reached the zone 
+      (lambda (zone) 
+        (zone-host-set! zone (car (zone-procs zone)))
+        (zone-host zone)))
+        
+    ((1) ;; host will be the last procedure that reached the zone
+      (lambda (zone)
+        (zone-host-set! zone (last (zone-procs zone)))
+        (zone-host zone)))
+
+    (else
+      (error procedure-for-chosing-host "-- can't find that procedure for chosing zone host"))))
+
+(define (write-zone zone options port)
+  (define (spaces)
+    (write "    " port))
+  
+  (define (write-host-exit lbl procs)
+    (spaces)
+    (spaces)
+    (write lbl port)
+    (write " -> " port)
+    (write (map proc-obj-name procs))
+    (newline port))
+
+  (define (write-host-entry lbl procs)
+    (spaces)
+    (spaces)
+    (write (map proc-obj-name procs))
+    (write " -> " port)
+    (write lbl port)
+    (newline port))
+
+  (write " ZONE BEGIN { " port)
+  (newline port)
+
+  (let ((proc-names (map proc-obj-name (zone-procs zone))))
+    (spaces)
+    (write "procs: ")
+    (write proc-names port)
+    (newline port))
+  
+  (spaces)
+  (write "bb-lbls: " port)
+  (write (zone-bb-lbls zone) port)
+  (newline port)
+
+  (spaces)
+  (write  "host: " port)
+  (write (proc-obj-name (zone-host zone)) port)
+  (newline port)
+
+  (spaces)
+  (write "entries from other host:")
+  (newline port)
+  (table-for-each write-host-entry (zone-host-entries zone))
+
+  (spaces)
+  (write "exits to other host:")
+  (newline port)
+  (table-for-each write-host-exit (zone-host-exits zone))
+  
+  (write "} ZONE END " port)
+  (newline port))
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;; 
+;; Reachability analysis / partitioning the bbs
+;; --------------------------------------------
+;; A bbs layout contains a vector of zone of code
+;; and a mapping from the block label to the zone of code a
+;; block belongs to.
+
+(define-type bbs-layout
+  zones ;; the vector of the zone of code in the bbs, defined by the reachability from procedure roots
+  bb-locs ;; a mapping of lbl -> zones index ; the localisation of a bb, in which zone is it located
+  )
+
+(define (nb-of-zones bbs-lay)
+  (vector-length (bbs-layout-zones bbs-lay)))
+
+(define (proc-zone proc bbs-lay)
+  (let ((zone-index 
+          (table-ref
+            (bbs-layout-bb-locs bbs-lay)
+            (proc-obj-entry-lbl proc)
+            #f)))
+    (if zone-index
+      (stretchable-vector-ref (bbs-layout-zones bbs-lay) zone-index)
+      #f)))
+
+(define (lbl-num->zone lbl bbs-lay)
+  (let ((zone-index (table-ref (bbs-layout-bb-locs bbs-lay) lbl #f)))
+    (if zone-index
+      (stretchable-vector-ref (bbs-layout-zones bbs-lay) zone-index)
+      (error lbl "-- is not a label in the bbs partition"))))
+
+(define (lbl-same-zone? bbs-lay lbl1 lbl2)
+  (let ((bb-locs (bbs-layout-bb-locs bbs-lay)))
+    (eq? 
+      (table-ref bb-locs lbl1 #f)
+      (table-ref bb-locs lbl2 #f))))
+
+(define (bb-same-zone? bbs-lay bb1 bb2)
+  (lbl-same-zone? bbs-lay (bb-lbl-num bb1) (bb-lbl-num bb2)))
+
+(define (code-same-zone? bbs-lay code-obj1 code-obj2)
+  (bb-same-zone? bbs-lay (code-bb code-obj1) (code-bb code-obj2)))
+
+(define (bbs-layout-for-each-zone proc bbs-lay)
+  (stretchable-vector-for-each 
+   (lambda (zone i) (proc zone))
+   (bbs-layout-zones bbs-lay)))
+
+;; Printing a bbs-layout
+(define (write-bbs-layout bbs-lay options port)
+  
+  (table-for-each
+    (lambda (bb-lbl id)
+      (let ((procs (zone-procs
+              (stretchable-vector-ref (bbs-layout-zones bbs-lay) id))))      
+        (write `(block: ,bb-lbl in ,(map proc-obj-name procs)) port)
+        (newline port)))
+    (bbs-layout-bb-locs bbs-lay))
+
+  (newline port)
+  (bbs-layout-for-each-zone 
+    (lambda (zone) 
+      (write-zone zone options port)
+      (newline port)) 
+    bbs-lay))
+
+;; Buidling a bbs layout and adding the info 
+;; to the global var "targ-host-shared-zone" and "targ-bbs-layout"
+(define (build-bbs-layout bbs bbs-procs)
+  (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs)) 
+  (define entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc bbs lbl)))
+  
+  (define bb-locs (make-table))
+  (define zones #f)
+
+  (define (get-all-successors bb)
+    (let ((jump-ret (bb-jump-return bb))
+          (direct-successors (bb-successors bb)))
+      (if (null? jump-ret)
+        direct-successors
+        (cons (car jump-ret) direct-successors))))
+
+  (define (dfs-fill-bb-locs! current-root bb-lbl)
+    (let* ((roots? (table-ref bb-locs bb-lbl #f))
+           (new-roots (if roots?
+                          (and (not (= (car roots?) current-root))
+                               (cons current-root roots?))
+                          (list current-root))))
+      (when new-roots
+        (table-set! bb-locs bb-lbl new-roots)
+        (map
+          (lambda (lbl) (dfs-fill-bb-locs! current-root lbl))
+          (get-all-successors (lbl-num->bb bb-lbl bbs))))))
+  
+  (define (make-zone-vector!) 
+    ;; reverting the mapping : create the actual code region,
+    ;; from the list of procedure entry, and fill the list of bb 
+    ;; that belongs to that specific code regions  
+    (define zone-vector (make-stretchable-vector #f))
+    (define prc-entry-lbls-to-index (make-table))
+
+    (table-for-each
+      (lambda (lbl prc-entry-lbls)
+        (let ((zone-index (table-ref prc-entry-lbls-to-index prc-entry-lbls #f))) 
+          (if (not zone-index)
+            (let ((new-zone-index (stretchable-vector-length zone-vector))
+                  (new-zone 
+                    (make-zone 
+                      (map entry-lbl->proc prc-entry-lbls) ;; procs that reached that zone
+                      (list lbl) ;; label of blocks in that zone
+                      (queue-empty) ;; list of code instruction
+                      #f ;; procedure whose host will contain the code of the zone
+                      (make-table) ;; bb that are entry to the host 
+                      (make-table) ;; bb that are exit out of the host
+                      )))
+              (table-set! prc-entry-lbls-to-index prc-entry-lbls new-zone-index)
+              (table-set! bb-locs lbl new-zone-index)
+              (stretchable-vector-set! zone-vector new-zone-index new-zone)
+              (let* ((host-proc (chose-host! new-zone))
+                     (hosted-zones (table-ref targ-host-shared-zones host-proc '())))
+                (table-set! targ-host-shared-zones host-proc (cons new-zone hosted-zones))))
+            
+            (let ((zone (stretchable-vector-ref zone-vector zone-index)))
+              (zone-bb-lbls-set! zone (cons lbl (zone-bb-lbls zone)))
+              (table-set! bb-locs lbl zone-index)))))
+      bb-locs)
+    zone-vector)
+
+  (define (fill-zone-entries-exits! zone)
+    ;; are roots of the sub bbs the blocks which have a parent that
+    ;; is not in the zone
+    (define (host-of lbl)
+      (zone-host (stretchable-vector-ref zones (table-ref bb-locs lbl #f))))
+
+    (define (keep-other-host host-procs)
+      (keep 
+        (lambda (host-prc) (not (eq? (zone-host zone) host-prc))) 
+        host-procs))
+
+    (for-each
+      (lambda (bb)
+        (let ((bb-lbl (bb-lbl-num bb))
+              (diff-origin-hosts 
+                  (keep-other-host (map host-of (bb-precedents bb))))
+              (diff-target-hosts 
+                  (keep-other-host (map host-of (get-all-successors bb)))))
+          (if (pair? diff-origin-hosts)
+            (table-set! (zone-host-entries zone) bb-lbl diff-origin-hosts))
+          (if (pair? diff-target-hosts)
+            (table-set! (zone-host-exits zone) bb-lbl diff-target-hosts))))
+      (map 
+        (lambda (lbl) 
+          (lbl-num->bb lbl bbs)) 
+        (zone-bb-lbls zone))))
+
+  (define (dispatch-bbs-code-among-zones!) 
+    ;; using queue to put the code list in the correct order 
+    ;; directly; then getting a list from a queue is const time
+    ;; filling the code-list of each code zone
+    (let loop-bbs-code ((bbs-code-lst (bbs->code-list bbs)))
+      (if (pair? bbs-code-lst)
+        (let* ((code-obj   (car bbs-code-lst))
+               (zone-index (table-ref bb-locs (bb-lbl-num (code-bb code-obj)) #f))
+               (zone-code  (zone-code-lst (stretchable-vector-ref zones zone-index))))
+          (queue-put! zone-code code-obj)
+          (loop-bbs-code (cdr bbs-code-lst)))
+        (stretchable-vector-for-each 
+          (lambda (zone i)
+            (let ((code-lst (queue->list (zone-code-lst zone))))
+              (zone-code-lst-set! zone code-lst)))
+          zones))))
+
+  ;; mapping each bb to a zone of code,
+  ;; where each region is for now a list of proc-root
+  (for-each
+    (lambda (entry-lbl)
+      (dfs-fill-bb-locs! entry-lbl entry-lbl))
+    (bbs-entry-lbls-nums bbs))
+  
+  ;; initialize the vector of zone
+  (set! zones (make-zone-vector!))
+ 
+  ;; fill the tables of host entries and exit 
+  (stretchable-vector-for-each
+    (lambda (zone i) (fill-zone-entries-exits! zone))
+    zones)
+
+  ;; fill the list of code-obj for each zone
+  (dispatch-bbs-code-among-zones!)
+
+  (let ((bbs-lay (make-bbs-layout zones bb-locs)))
+    (table-set! targ-bbs-layouts bbs bbs-lay)
+    bbs-lay))
+
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;
+;; Managing the shared code zone and informations on the layouts of the procedures bbs
+;; -----------------------------------------------------------------------------------
+
+(define (get-proc-bbs-layout proc)
+  (let* ((x (proc-obj-code proc))
+         (bbs-lay (table-ref targ-bbs-layouts x #f)))
+    (if bbs-lay
+      bbs-lay
+      x)))
+
+(define (get-proc-zone proc)
+  (let ((proc-bbs-lay (get-proc-bbs-layout proc)))
+    (if (eq? (proc-obj-code proc) proc-bbs-lay)
+      proc-bbs-lay
+      (proc-zone proc proc-bbs-lay))))
+
+(define (get-proc-code proc)
+  (let ((own-code
+          (zone-code-lst (get-proc-zone proc)))
+        (hosted-codes 
+          (map 
+            zone-code-lst 
+            (table-ref targ-host-shared-zones proc '()))))
+    (apply append (cons 
+      (if (bbs? own-code) (bbs->code-list own-code) own-code) 
+      hosted-codes))))
+
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 

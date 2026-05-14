@@ -23,6 +23,12 @@
 ;; Back end for C language (part 2)
 ;; -----------------------
 
+;; procedure to scan the sets of shared code
+;; shared code should be set in its own list in t-c-1
+;; then dumped accordingly when needed
+(define (targ-scan-shared-code obj)
+  (error "-- not implemented yet"))
+
 (define (targ-scan-procedure obj c-decls-queue)
   (let* ((proc (car obj))
          (p (cdr obj)))
@@ -48,14 +54,10 @@
     (if (proc-obj-primitive? proc)
         (targ-use-obj (string->symbol (proc-obj-name proc))))
 
-;;    (targ-repr-begin-proc!)
-
     (let ((x (proc-obj-code proc)))
       (if (bbs? x)
-        (targ-scan-scheme-procedure x c-decls-queue)
+        (targ-scan-scheme-procedure x proc c-decls-queue)
         (targ-scan-c-procedure x c-decls-queue)))
-
-;;    (targ-repr-end-proc!)
 
     (targ-cell-set! (caddr p) (+ targ-lbl-alloc 1))
 
@@ -93,32 +95,57 @@
                     (loop3 (cdr l) i)))))))))
 
     (if targ-info-port
-      (newline targ-info-port))
+      (newline targ-info-port))))
 
-    ))
+(define (targ-scan-scheme-procedure bbs proc c-decls-queue)
+  (if allow-globalized-bbs
+    (let ((proc-zone (get-proc-zone proc)))
+      
+      (set! targ-proc-entry-lbl   (proc-obj-entry-lbl proc))
+      (set! targ-proc-lbl-counter 
+        (if (eq? bbs proc-zone)
+          (make-counter (bbs-next-lbl-num bbs))
+          (make-counter (length (zone-bb-lbls proc-zone)))))
 
-(define (targ-scan-scheme-procedure bbs c-decls-queue)
+      (let loop ((prev-bb #f)
+                 (prev-gvm-instr #f)
+                 (l (get-proc-code proc)))
+        (if (not (null? l))
+          (let ((pres-bb (code-bb (car l)))
+                (pres-gvm-instr (code-gvm-instr (car l)))
+                (pres-slots-needed (code-slots-needed (car l)))
+                (next-gvm-instr (if (null? (cdr l))
+                                  #f
+                                  (code-gvm-instr (cadr l)))))
 
-  (set! targ-proc-entry-lbl   (bbs-entry-lbl-num bbs))
-  (set! targ-proc-lbl-counter (make-counter (bbs-next-lbl-num bbs)))
+            (targ-gen-gvm-instr prev-gvm-instr
+                                pres-gvm-instr
+                                next-gvm-instr
+                                pres-slots-needed)
 
-  (let loop ((prev-bb #f)
-             (prev-gvm-instr #f)
-             (l (bbs->code-list bbs)))
-    (if (not (null? l))
-      (let ((pres-bb (code-bb (car l)))
-            (pres-gvm-instr (code-gvm-instr (car l)))
-            (pres-slots-needed (code-slots-needed (car l)))
-            (next-gvm-instr (if (null? (cdr l))
-                              #f
-                              (code-gvm-instr (cadr l)))))
+            (loop pres-bb pres-gvm-instr (cdr l)))))
+    )
+    (begin  
+      (set! targ-proc-entry-lbl   (bbs-entry-lbl-num bbs))
+      (set! targ-proc-lbl-counter (make-counter (bbs-next-lbl-num bbs)))
 
-        (targ-gen-gvm-instr prev-gvm-instr
-                            pres-gvm-instr
-                            next-gvm-instr
-                            pres-slots-needed)
+      (let loop ((prev-bb #f)
+                 (prev-gvm-instr #f)
+                 (l (bbs->code-list bbs)))
+        (if (not (null? l))
+          (let ((pres-bb (code-bb (car l)))
+                (pres-gvm-instr (code-gvm-instr (car l)))
+                (pres-slots-needed (code-slots-needed (car l)))
+                (next-gvm-instr (if (null? (cdr l))
+                                  #f
+                                  (code-gvm-instr (cadr l)))))
 
-        (loop pres-bb pres-gvm-instr (cdr l))))))
+            (targ-gen-gvm-instr prev-gvm-instr
+                                pres-gvm-instr
+                                next-gvm-instr
+                                pres-slots-needed)
+
+            (loop pres-bb pres-gvm-instr (cdr l))))))))
 
 (define (targ-scan-c-procedure c-proc c-decls-queue)
 
@@ -156,8 +183,6 @@
                            (targ-make-glbl "" targ-proc-unique-name))
                      #\newline))
 
-;;    (targ-repr-begin-block! 'entry targ-proc-entry-lbl)
-
     ; move arguments from registers to stack frame
 
     (let loop1 ((i 1))
@@ -171,11 +196,6 @@
 
     (targ-emit
       (targ-loc (make-stk fs) (targ-opnd ret)))
-
-;(targ-emit (targ-loc (make-stk (+ fs 1)) (targ-opnd (make-obj 1234567))));*********************
-;(targ-emit (targ-loc (make-stk (+ fs 2)) (targ-opnd (make-obj 1234567))))
-;(targ-emit (targ-loc (make-stk (+ fs 3)) (targ-opnd (make-obj 1234567))))
-;(targ-emit (targ-loc (make-stk (+ fs 4)) (targ-opnd (make-obj 1234567))))
 
     ; setup new return address
 
@@ -218,25 +238,14 @@
             '("NOTHING")
             (targ-opnd return-addr-reg)))
 
-;;    (targ-repr-exit-block! #f)
-
-;;    (targ-repr-end-block!)
-
     (targ-emit-label-return lbl fs (- fs 1) (targ-build-gc-map-all-live fs) #f)
 
-;;    (targ-repr-begin-block! 'return lbl)
-
     (targ-emit (targ-adjust-stack 0))
-
-;;    (targ-repr-exit-block! #f)
 
     (targ-emit
       (list "JUMPPRM"
             '("NOTHING")
-            (targ-opnd (make-stk fs))))
-
-;;    (targ-repr-end-block!)
-))
+            (targ-opnd (make-stk fs))))))
 
 (define targ-inline-c-proc? #f)
 
@@ -573,8 +582,6 @@
   (set! targ-proc-entry-frame
     (and prev-gvm-instr (gvm-instr-frame prev-gvm-instr)))
 
-;;  (write-gvm-instr gvm-instr (current-output-port))(newline);*************
-
   (if targ-track-scheme-option?
     (let* ((src (node-source targ-proc-instr-node))
            (x (locat-filename-and-line (and src (source-locat src))))
@@ -804,9 +811,7 @@
                              (targ-make-glbl "" targ-proc-unique-name))
                        #\newline)))
 
-    (targ-begin-fr)
-;;    (targ-repr-begin-block! 'entry lbl)
-))
+    (targ-begin-fr)))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -1306,6 +1311,10 @@
          (targ-adjust-stack fs))
 
         (cond ((lbl? opnd)
+                ;; ideally, if lbl is not in the same bbs partition / sub-bbs, we would want to jump to the host
+                ;; of that sub-bbs. If passing the code we can find the bb from the code object, and if having access
+                ;; to the partition of the bbs, we can find the sub-bbs from the bb lbls
+
                (let ((n (lbl-num opnd)))
 ;;                 (targ-repr-exit-block! (if nb-args #f n))
                  (if (and next-lbl (= next-lbl n)) ; fall through?

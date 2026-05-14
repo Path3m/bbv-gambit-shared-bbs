@@ -723,7 +723,7 @@
 ;; take a list of proc object, create a global bbs with all procedure in the list
 ;; pointing toward the bbs, the global bbs contains all the blocks in the bbs of the 
 ;; procedures, numbered correctly
-(define allow-globalized-bbs #f)
+(define allow-globalized-bbs #t)
 
 (define (procs-bbs-union! proc-lst)
   ;; TODO :
@@ -789,7 +789,7 @@
         (car lst-proc)))))
 
 ;; maps a bbs to the list of procedure that references it
-(define (make-bbs2proc-mapping procs)
+(define (make-bbs-to-proc-mapping procs)
   (define bbs2proc (make-table))
   
   (for-each
