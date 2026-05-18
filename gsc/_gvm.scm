@@ -4712,7 +4712,7 @@
 (set! show-source-location? #f)
 
 (define (virtual.dump-gvm procs port)
-  (define dumped-bbs (make-table))
+  (define dumped-bbs (make-table 'test: eq?))
   (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc procs))
 
   (define (dump-proc p)
