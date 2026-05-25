@@ -134,6 +134,9 @@
                      ((track-scheme)
                       (set! compiler-option-track-scheme       #t)
                       #t)
+                     ((allow-globalized-bbs)
+                      (set! allow-globalized-bbs  #t)
+                      #t)
                      ((c dynamic exe obj link flat
                          check force keep-temp
                          o l module-ref linker-name prelude postlude
@@ -723,7 +726,7 @@
 ;; take a list of proc object, create a global bbs with all procedure in the list
 ;; pointing toward the bbs, the global bbs contains all the blocks in the bbs of the 
 ;; procedures, numbered correctly
-(define allow-globalized-bbs #t)
+(define allow-globalized-bbs #f)
 
 (define (procs-bbs-union! proc-lst)
   ;; TODO :
@@ -1016,7 +1019,7 @@
         (clear-context)
 
         (if profile-with-statprof (statprof-end "./gsc-profile"))
-        
+
         (append scheme-procs c-procs)))))
 
 (define *bb* '())
@@ -1456,9 +1459,7 @@
                 (else
                  (assign-var-to-loc (list-ref parms (- name 1)) loc)))
           (loop (cdr l)))))
-
-;;;;;;;;;;;;;;;;;;
-'(pp (list '********2 fs (map (lambda (x) (and x (var-name x))) slots-list) (map (lambda (x) (and x (var-name x))) regs-list) (and closed-list (map var-name closed-list))))
+    
     (make-context fs
                   slots-list
                   regs-list
@@ -1858,25 +1859,25 @@
 
 (define (gen-node node live reason)
 
-  #;
-  (begin
-    (display "------------------ gen-node: ")
-    (newline)
-    (pp (parse-tree->expression node))
-    (display "live: ")
-    (pp (map var-name (varset->list live)))
-    (display "regs  : ")
-    (pp (map (lambda (x) (if (var? x) (var-name x) x)) regs))
-    (display "slots : ")
-    (pp (map (lambda (x) (if (var? x) (var-name x) x)) slots))
-    (display "closed: ")
-    (pp (map (lambda (x) (if (var? x) (var-name x) x)) closed))
-    (display "reason: ")
-    (pp (cond ((reason-tail? reason) 'tail)
-              ((reason-need? reason) 'need)
-              ((reason-side? reason) 'side)
-              ((reason-pred? reason) 'pred)
-              (else '???))))
+  
+  ;;(begin
+  ;;  (display "------------------ gen-node: ")
+  ;;  (newline)
+  ;;  (pp (parse-tree->expression node))
+  ;;  (display "live: ")
+  ;;  (pp (map var-name (varset->list live)))
+  ;;  (display "regs  : ")
+  ;;  (pp (map (lambda (x) (if (var? x) (var-name x) x)) regs))
+  ;;  (display "slots : ")
+  ;;  (pp (map (lambda (x) (if (var? x) (var-name x) x)) slots))
+  ;;  (display "closed: ")
+  ;;  (pp (map (lambda (x) (if (var? x) (var-name x) x)) closed))
+  ;;  (display "reason: ")
+  ;;  (pp (cond ((reason-tail? reason) 'tail)
+  ;;            ((reason-need? reason) 'need)
+  ;;            ((reason-side? reason) 'side)
+  ;;            ((reason-pred? reason) 'pred)
+  ;;            (else '???))))
 
   (cond ((cst? node)
          (gen-return node live reason (make-obj (cst-val node))))
