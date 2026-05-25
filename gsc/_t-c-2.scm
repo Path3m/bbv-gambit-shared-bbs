@@ -124,10 +124,7 @@
                             pres-gvm-instr
                             next-gvm-instr
                             pres-slots-needed)
-        (loop pres-gvm-instr (cdr l)))))
-  
-  (write-bbs-layout (table-ref targ-bbs-layouts bbs) '() (current-output-port))
-  (step))
+        (loop pres-gvm-instr (cdr l))))))
 
 (define (targ-scan-c-procedure c-proc c-decls-queue)
 
