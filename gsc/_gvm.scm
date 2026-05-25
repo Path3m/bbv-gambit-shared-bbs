@@ -314,6 +314,21 @@
       (and entry-lbls-to-proc
            (table-ref entry-lbls-to-proc lbl #f)))))
 
+;; assumes the given procedures all share the same bbs
+(define (make-entry-lbl-to-proc-map procs)
+  (define entry-lbl/proc-tbl (make-table))
+  
+  (for-each 
+    (lambda (proc)
+      (table-set! 
+        entry-lbl/proc-tbl 
+        (proc-obj-entry-lbl proc)
+        proc))
+    procs)
+
+  (lambda (lbl)
+    (table-ref entry-lbl/proc-tbl lbl #f)))
+
 (define (make-pattern nb-parms nb-opts nb-keys rest?)
   (let* ((max-pos-args (- nb-parms nb-keys (if rest? 1 0)))
          (min-args (- max-pos-args nb-opts)))
@@ -1061,6 +1076,330 @@
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 ;;
+;; Zone of code and shared code region
+;; --------------------------------------------
+;; A region of code is a set of basic block that can be reached from the
+;; exact same set of procedure entry block when traversing the cfg
+;; A code region is said to be shared when there are at least two procedures
+;; where you can reach a block in that region from an entry block of one of the procedure
+(define-type zone
+  procs
+  bb-lbls
+  code-lst
+  host ;; procedure that will host the code of the shared zone
+  host-entries ;; mapping from bb -> other host that make a jump to that bb
+  host-exits ;; mapping from bb -> other host that is jumped to from that bb
+  )
+
+(define (zone-name obj)
+  (let ((procs (zone-procs obj)))
+    (if (null? (cdr procs)) ;; zone is the code reachable from only one procedure
+      (proc-obj-name (car procs))
+      (string-concatenate
+        (cons
+          "code-shared-by___"
+          (map
+            (lambda (proc)
+              (string-concatenate (list (proc-obj-name proc) "___")))
+            procs))))))
+
+(define (lbl-host-entry? lbl zone)
+  (table-ref (zone-host-entries zone) lbl #f))
+
+(define (bb-host-entry? bb zone)
+  (lbl-host-entry? (bb-lbl-num bb) zone))
+
+(define (shared-zone? obj)
+  (and (zone? obj)
+       (pair? (cdr (zone-procs obj))))) ;; at least 2 element in the procs list
+
+(define (shared-bbs? obj)
+  (and (bbs? obj)
+       (pair? (cdr (bbs-entry-lbls-nums obj))))) ; at least 2 entry labels
+
+(define (zone-global-code obj)
+  (proc-obj-code (car (zone-procs obj))))
+
+(define procedure-for-chosing-host 0)
+(define chose-host!
+  (case procedure-for-chosing-host
+    ((0) ;; host will be the first procedure that reached the zone
+      (lambda (zone) 
+        (zone-host-set! zone (car (zone-procs zone)))
+        (zone-host zone)))
+        
+    ((1) ;; host will be the last procedure that reached the zone
+      (lambda (zone)
+        (zone-host-set! zone (last (zone-procs zone)))
+        (zone-host zone)))
+
+    (else
+      (error procedure-for-chosing-host "-- can't find that procedure for chosing zone host"))))
+
+(define (owned-by? zone proc)
+  (and (null? (cdr (zone-procs zone))) ; accessible from only one proc
+       (eq? (car (zone-procs zone)) proc))) ; the root proc of the zone is the one passed as argument
+
+(define (write-zone zone options port)
+  (define (spaces)
+    (write "    " port))
+  
+  (define (write-host-exit lbl lbl/proc-lst)
+    (spaces)
+    (spaces)
+    (write lbl port)
+    (write " -> " port)
+    (write (map (lambda (lbl/proc) `(,(car lbl/proc):,(proc-obj-name (cdr lbl/proc)))) lbl/proc-lst))
+    (newline port))
+
+  (define (write-host-entry lbl lbl/proc-lst)
+    (spaces)
+    (spaces)
+    (write (map (lambda (lbl/proc) `(,(car lbl/proc):,(proc-obj-name (cdr lbl/proc)))) lbl/proc-lst))
+    (write " -> " port)
+    (write lbl port)
+    (newline port))
+
+  (write " ZONE BEGIN { " port)
+  (newline port)
+
+  (let ((proc-names (map proc-obj-name (zone-procs zone))))
+    (spaces)
+    (write "procs: ")
+    (write proc-names port)
+    (newline port))
+  
+  (spaces)
+  (write "bb-lbls: " port)
+  (write (zone-bb-lbls zone) port)
+  (newline port)
+
+  (spaces)
+  (write  "host: " port)
+  (write (proc-obj-name (zone-host zone)) port)
+  (newline port)
+
+  (spaces)
+  (write "entries from other host:")
+  (newline port)
+  (table-for-each write-host-entry (zone-host-entries zone))
+
+  (spaces)
+  (write "exits to other host:")
+  (newline port)
+  (table-for-each write-host-exit (zone-host-exits zone))
+  
+  (write "} ZONE END " port)
+  (newline port))
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;; 
+;; Reachability analysis / partitioning the bbs
+;; --------------------------------------------
+;; A bbs layout contains a vector of zone of code
+;; and a mapping from the block label to the zone of code a
+;; block belongs to.
+
+(define-type bbs-layout
+  zones ;; the vector of the zone of code in the bbs, defined by the reachability from procedure roots
+  bb-locs ;; a mapping of lbl -> zones index ; the localisation of a bb, the zone it belongs to
+  )
+
+(define (nb-of-zones bbs-lay)
+  (vector-length (bbs-layout-zones bbs-lay)))
+
+(define (proc-zone proc bbs-lay)
+  (let ((zone-index
+          (table-ref
+            (bbs-layout-bb-locs bbs-lay)
+            (proc-obj-entry-lbl proc)
+            #f)))
+    (if zone-index
+      (stretchable-vector-ref (bbs-layout-zones bbs-lay) zone-index)
+      #f)))
+
+(define (lbl-num->zone lbl bbs-lay)
+  (let ((zone-index (table-ref (bbs-layout-bb-locs bbs-lay) lbl #f)))
+    (if zone-index
+      (stretchable-vector-ref (bbs-layout-zones bbs-lay) zone-index)
+      (error lbl "-- is not a label in the bbs partition"))))
+
+(define (bb->zone bb bbs-lay)
+  (lbl-num->zone (bb-lbl-num bb) bbs-lay))
+
+(define (lbl-same-zone? bbs-lay lbl1 lbl2)
+  (let ((bb-locs (bbs-layout-bb-locs bbs-lay)))
+    (eq? 
+      (table-ref bb-locs lbl1 #f)
+      (table-ref bb-locs lbl2 #f))))
+
+(define (bb-same-zone? bbs-lay bb1 bb2)
+  (lbl-same-zone? bbs-lay (bb-lbl-num bb1) (bb-lbl-num bb2)))
+
+(define (code-same-zone? bbs-lay code-obj1 code-obj2)
+  (bb-same-zone? bbs-lay (code-bb code-obj1) (code-bb code-obj2)))
+
+(define (bbs-layout-for-each-zone proc bbs-lay)
+  (stretchable-vector-for-each
+   (lambda (zone i) (proc zone))
+   (bbs-layout-zones bbs-lay)))
+
+;; Printing a bbs-layout
+(define (write-bbs-layout bbs-lay options port)
+  
+  (table-for-each
+    (lambda (bb-lbl id)
+      (let ((procs (zone-procs
+              (stretchable-vector-ref (bbs-layout-zones bbs-lay) id))))      
+        (write `(block: ,bb-lbl in ,(map proc-obj-name procs)) port)
+        (newline port)))
+    (bbs-layout-bb-locs bbs-lay))
+
+  (newline port)
+  (bbs-layout-for-each-zone
+    (lambda (zone) 
+      (write-zone zone options port)
+      (newline port)) 
+    bbs-lay))
+
+;; Buidling a bbs layout
+(define (build-bbs-layout bbs bbs-procs) 
+  (define entry-lbl->proc (make-entry-lbl-to-proc-map bbs-procs))
+  
+  (define bb-locs (make-table))
+  (define zones #f)
+
+  (define (get-all-successors bb)
+    (let ((jump-ret (bb-jump-return bb))
+          (direct-successors (bb-successors bb)))
+      (if (null? jump-ret)
+        direct-successors
+        (cons (car jump-ret) direct-successors))))
+
+  (define (dfs-fill-bb-locs! current-root bb-lbl)
+    (let* ((roots? (table-ref bb-locs bb-lbl #f))
+           (new-roots (if roots?
+                          (and (not (= (car roots?) current-root))
+                               (cons current-root roots?))
+                          (list current-root))))
+      (when new-roots
+        (table-set! bb-locs bb-lbl new-roots)
+        (map
+          (lambda (lbl) (dfs-fill-bb-locs! current-root lbl))
+          (get-all-successors (lbl-num->bb bb-lbl bbs))))))
+  
+  (define (make-zone-vector!) 
+    ;; reverting the mapping : create the actual code region,
+    ;; from the list of procedure entry, and fill the list of bb
+    ;; that belongs to that specific code regions  
+    (define zone-vector (make-stretchable-vector #f))
+    (define prc-entry-lbls-to-index (make-table))
+
+    (table-for-each
+      (lambda (lbl prc-entry-lbls)
+        (let ((zone-index (table-ref prc-entry-lbls-to-index prc-entry-lbls #f))) 
+          (if (not zone-index)
+            (let ((new-zone-index (stretchable-vector-length zone-vector))
+                  (new-zone
+                    (make-zone
+                      (map entry-lbl->proc prc-entry-lbls) ;; procs that reached that zone
+                      (list lbl) ;; label of blocks in that zone
+                      (queue-empty) ;; list of code instruction
+                      #f ;; procedure whose host will contain the code of the zone
+                      (make-table) ;; bb that are entry to the host
+                      (make-table) ;; bb that are exit out of the host
+                      )))
+              (table-set! prc-entry-lbls-to-index prc-entry-lbls new-zone-index)
+              (table-set! bb-locs lbl new-zone-index)
+              (stretchable-vector-set! zone-vector new-zone-index new-zone)
+              (chose-host! new-zone)
+              (if (not (zone-host new-zone))
+                (error new-zone "can't find proper host for the zone")))
+            
+            (let ((zone (stretchable-vector-ref zone-vector zone-index)))
+              (zone-bb-lbls-set! zone (cons lbl (zone-bb-lbls zone)))
+              (table-set! bb-locs lbl zone-index)))))
+      bb-locs)
+    zone-vector)
+
+  (define (fill-zone-entries-exits! zone)
+    ;; are roots of the sub bbs the blocks which have a parent that
+    ;; is not in the zone
+    (define (host-of lbl)
+      (cons lbl 
+            (zone-host 
+              (stretchable-vector-ref 
+                zones 
+                (table-ref bb-locs lbl #f)))))
+
+    (define (keep-other-host lbl/host-proc-lst)
+      (keep
+        (lambda (lbl/host-prc) 
+          (not (eq? (zone-host zone) (cdr lbl/host-prc)))) 
+        lbl/host-proc-lst))
+
+    (for-each
+      (lambda (bb)
+        (let ((bb-lbl (bb-lbl-num bb))
+              (diff-origin-hosts
+                  (keep-other-host (map host-of (bb-precedents bb))))
+              (diff-target-hosts
+                  (keep-other-host (map host-of (get-all-successors bb)))))
+          (if (pair? diff-origin-hosts)
+            (table-set! (zone-host-entries zone) bb-lbl diff-origin-hosts))
+          (if (pair? diff-target-hosts)
+            (table-set! (zone-host-exits zone) bb-lbl diff-target-hosts))))
+      (map
+        (lambda (lbl) 
+          (lbl-num->bb lbl bbs)) 
+        (zone-bb-lbls zone))))
+
+  (define (dispatch-bbs-code-among-zones!) 
+    ;; using queue to put the code list in the correct order
+    ;; directly; then getting a list from a queue is const time
+    ;; filling the code-list of each code zone
+    (let loop-bbs-code ((bbs-code-lst (bbs->code-list bbs)))
+      (if (pair? bbs-code-lst)
+        (let* ((code-obj   (car bbs-code-lst))
+               (zone-index (table-ref bb-locs (bb-lbl-num (code-bb code-obj)) #f))
+               (zone-code  (zone-code-lst (stretchable-vector-ref zones zone-index))))
+          (queue-put! zone-code code-obj)
+          (loop-bbs-code (cdr bbs-code-lst)))
+        (stretchable-vector-for-each
+          (lambda (zone i)
+            (let ((code-lst (queue->list (zone-code-lst zone))))
+              (zone-code-lst-set! zone code-lst)))
+          zones))))
+
+  ;; mapping each bb to a zone of code,
+  ;; where each region is for now a list of proc-root
+  (for-each
+    (lambda (entry-lbl)
+      (dfs-fill-bb-locs! entry-lbl entry-lbl))
+    (bbs-entry-lbls-nums bbs))
+  
+  ;; assertion for debuging
+  (bbs-for-each-bb
+    (lambda (bb)
+      (if (not (table-ref bb-locs (bb-lbl-num bb) #f))
+        (error (bb-lbl-num bb) "is a bb lbl but is not found in the bb loc")))
+    bbs)
+
+  ;; initialize the vector of zone
+  (set! zones (make-zone-vector!))
+ 
+  ;; fill the tables of host entries and exit
+  (stretchable-vector-for-each
+    (lambda (zone i) (fill-zone-entries-exits! zone))
+    zones)
+
+  ;; fill the list of code-obj for each zone
+  (dispatch-bbs-code-among-zones!)
+
+  (make-bbs-layout zones bb-locs))
+
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;
 ;; 'Purification' of basic block sets:
 ;; ----------------------------------
 
@@ -1098,8 +1437,7 @@
   #t)
 
 (define (assert-same-roots bbs procs blame)
-  (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc procs)) 
-  (define entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car procs)) lbl)))
+  (define entry-lbl->proc (make-entry-lbl-to-proc-map procs))
   
   (define proc-roots 
     (map 
@@ -1964,8 +2302,7 @@
 
     (if changed?
 
-        (let* ((code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
-               (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
+        (let* ((entry-lbl->proc (make-entry-lbl-to-proc-map bbs-procs)))
 
           ;; Reconstruct bbs
 
@@ -2075,9 +2412,34 @@
 ;; Step 5, Basic block set ordering:
 
 (define (bbs-order bbs bbs-procs)
+  (let* ((ordered-blocks (queue-empty))
+         (seen-lbl (make-table))
+         (left-to-schedule (stretchable-vector-copy (bbs-basic-blocks bbs)))
+         (bbs-lay (and allow-globalized-bbs
+                      (build-bbs-layout bbs bbs-procs)))
+         (bb-locs (and allow-globalized-bbs
+                       (bbs-layout-bb-locs bbs-lay))))
+    
+    ;; test if two block have the same host procedure
+    ;; TODO : see why the ordering is almost correct when using same-zone but not
+    ;; when using same host 
+    ;; question is what is the difference between the ordering on the host and the ordering on the zone ?
+    ;; ordering is correct, but the root of the main proc is put back in the ordered blocks queue at the end of the process due to the foreach entry-lbls loop
+    (define (same-host? lbl-lst)
+      (let ((get-host (lambda (lbl) (zone-host (lbl-num->zone lbl bbs-lay)))))
+        (or (not allow-globalized-bbs)
+            (let loop ((first-host (get-host (car lbl-lst)))
+                       (l          (cdr lbl-lst)))
+              (cond 
+                ((and (pair? l)
+                      (eq? first-host (get-host (car l))))
+                  (loop first-host (cdr l)))
+                ((null? l) #t)
+                (else      #f))))))
 
-  (let ((ordered-blocks (queue-empty))
-        (left-to-schedule (stretchable-vector-copy (bbs-basic-blocks bbs))))
+    ;; test if a block had already been seen 
+    (define (seen-lbl? lbl)
+      (table-ref seen-lbl lbl #f))
 
     ;; test if a basic block is in 'left-to-schedule' and return the
     ;; basic block if it is
@@ -2088,6 +2450,7 @@
     ;; remove basic block from 'left-to-schedule'
 
     (define (remove-bb! bb)
+      (table-set! seen-lbl (bb-lbl-num bb) #t)
       (stretchable-vector-set! left-to-schedule (bb-lbl-num bb) #f)
       bb)
 
@@ -2095,7 +2458,14 @@
     ;; still in 'left-to-schedule') or #f if there aren't any
 
     (define (prec-bb bb)
-      (let loop ((lst (bb-precedents bb)) (best #f) (best-fs #f))
+      (define bb-parents
+        (if allow-globalized-bbs
+          (keep
+            (lambda (lbl) (same-host? (list lbl (bb-lbl-num bb))))
+            (bb-precedents bb))
+          (bb-precedents bb)))
+
+      (let loop ((lst bb-parents) (best #f) (best-fs #f))
         (if (null? lst)
           best
           (let* ((lbl (car lst))
@@ -2108,8 +2478,46 @@
 
     ;; return the basic block which 'bb' jumps to (and that is still in
     ;; bbs) or #f if there aren't any
+    ;;
+    ;; if globalized bbs are allowed, then return successor in the same zone as bb
+    ;; also count return operand that are in the globalized bbs
 
     (define (succ-bb bb)
+      (define bb-zone 
+        (and allow-globalized-bbs 
+          (table-ref bb-locs (bb-lbl-num bb))))
+      
+      (define (lbl-opnd-zone opnd)
+        (table-ref bb-locs (lbl-obj-lbl opnd)))
+
+      (define (bb-dest-same-host-and-left-to-sched? lbl)
+        (let* ((lbl-zone (table-ref bb-locs lbl)))
+          (and (same-host? (list lbl (bb-lbl-num bb)))
+               (left-to-schedule? (lbl-num->bb lbl bbs)))))
+
+      (define (branches-to-host? bb)
+        ;; should return true if branch in the same host
+        (let ((branch (bb-branch-instr bb)))
+          (case (gvm-instr-kind branch)
+            ((ifjump) 
+              (same-host? (list (bb-lbl-num bb)
+                                (ifjump-true branch) 
+                                (ifjump-false branch))))
+            ((switch) 
+              (same-host? 
+                (cons (bb-lbl-num bb)
+                  (cons (switch-default branch)
+                    (map switch-case-lbl (switch-cases branch))))))
+            ((jump) 
+              (let ((opnd (jump-opnd branch))
+                    (ret-lbl (if (jump-ret branch) 
+                                 (list (jump-ret branch))
+                                '())))
+                (and (lbl? opnd)
+                     (same-host? (cons (bb-lbl-num bb) (cons (lbl-num opnd) ret-lbl))))))
+            (else
+             (compiler-internal-error
+              "bbs-order, unknown branch kind")))))
 
       (define (branches-to-lbl? bb)
         (let ((branch (bb-branch-instr bb)))
@@ -2121,39 +2529,57 @@
              (compiler-internal-error
               "bbs-order, unknown branch kind")))))
 
-      (define (best-succ bb1 bb2)   ;; heuristic that determines which
-        (if (branches-to-lbl? bb1)  ;; bb is most frequently executed
-           bb1
-           (if (branches-to-lbl? bb2)
-             bb2
-             (if (< (bb-exit-frame-size bb1)
-                    (bb-exit-frame-size bb2))
+      (define (best-succ bb1 bb2)   ;; heuristic that determines which bb is most frequently executed
+        (let ((branches-to? 
+                (if allow-globalized-bbs branches-to-host? branches-to-lbl?)))
+          (if (branches-to? bb1)
+             bb1
+             (if (branches-to? bb2)
                bb2
-               bb1))))
+               (if (< (bb-exit-frame-size bb1)
+                      (bb-exit-frame-size bb2))
+                 bb2
+                 bb1)))))
 
       (let ((branch (bb-branch-instr bb)))
         (case (gvm-instr-kind branch)
 
           ((ifjump)
-           (let* ((true-bb
-                   (left-to-schedule?
-                     (lbl-num->bb (ifjump-true branch) bbs)))
+            (let* ((true-bb
+                    (if allow-globalized-bbs
+                      (bb-dest-same-host-and-left-to-sched? 
+                        (ifjump-true branch))
+                      (left-to-schedule?
+                        (lbl-num->bb (ifjump-true branch) bbs))))
                   (false-bb
-                   (left-to-schedule?
-                     (lbl-num->bb (ifjump-false branch) bbs))))
-             (if (and true-bb false-bb)
-               (best-succ true-bb false-bb)
-               (or true-bb false-bb))))
+                    (if allow-globalized-bbs
+                      (bb-dest-same-host-and-left-to-sched? 
+                        (ifjump-false branch))
+                      (left-to-schedule?
+                        (lbl-num->bb (ifjump-false branch) bbs)))))
+              (if (and true-bb false-bb)
+                (best-succ true-bb false-bb)
+                (or true-bb false-bb))))
 
           ((switch)
-           (left-to-schedule?
-            (lbl-num->bb (switch-default branch) bbs)))
+           (if allow-globalized-bbs
+              (let* ((default-case (switch-default branch)))
+                (bb-dest-same-host-and-left-to-sched? default-case))
+              (left-to-schedule?
+                (lbl-num->bb (switch-default branch) bbs))))
 
           ((jump)
-           (let ((opnd (jump-opnd branch)))
-             (and (lbl? opnd)
-                  (left-to-schedule?
-                    (lbl-num->bb (lbl-num opnd) bbs)))))
+           (let ((opnd (jump-opnd branch))
+                 (ret-lbl (jump-ret branch)))
+              (if allow-globalized-bbs
+                (or 
+                  (and (lbl? opnd)
+                       (bb-dest-same-host-and-left-to-sched? (lbl-num opnd)))
+                  (and ret-lbl
+                       (bb-dest-same-host-and-left-to-sched? ret-lbl)))
+              (and (lbl? opnd)
+                (left-to-schedule?
+                  (lbl-num->bb (lbl-num opnd) bbs))))))
 
           (else
            (compiler-internal-error
@@ -2212,14 +2638,14 @@
 
     (for-each 
       (lambda (lbl)
-        (schedule-from (remove-bb! (lbl-num->bb lbl bbs))))
+        (when (not (seen-lbl? lbl))
+          (schedule-from (remove-bb! (lbl-num->bb lbl bbs)))))
       (bbs-entry-lbls-nums bbs))
 
     (let* ((new-bbs (make-bbs))
            (basic-blocks (make-stretchable-vector #f))
            (lbl-map (make-stretchable-vector #f))
-           (code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
-           (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
+           (entry-lbl->proc (make-entry-lbl-to-proc-map bbs-procs)))
 
       (define (replacement-lbl-num lbl)
         (or (stretchable-vector-ref lbl-map lbl) lbl))
@@ -3494,8 +3920,7 @@
            (lst-entry-label-instr (map bb-label-instr lst-entry-bb))
            (lst-types-before (map (lambda (entry-label) (generic-entry-frame-types (gvm-instr-frame entry-label))) lst-entry-label-instr))
            (old-bbs-roots (make-table))
-           (code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc bbs-procs))
-           (entry-lbl->proc (lambda (lbl) (code-entry-lbl->proc (proc-obj-code (car bbs-procs)) lbl))))
+           (entry-lbl->proc (make-entry-lbl-to-proc-map bbs-procs)))
 
       ;; modify the roots of the procedures here
       (bbs-entry-lbls-nums-set! 
@@ -3587,11 +4012,35 @@
     (define (replacement-lbl lbl)
       (bbs-version-lbl-replacement-of bbs lbl))
 
+    (define (make/entry-lbl->proc)
+      (define proc-tbl (make-table))
+      
+      (for-each 
+        (lambda (proc)
+          (table-set! proc-tbl (proc-obj-entry-lbl proc) proc))
+        bbs-procs)
+      
+      (lambda (lbl) (table-ref proc-tbl lbl #f)))
+
+    (define entry-lbl->proc (make/entry-lbl->proc))
+
     (bbs-for-each-bb
       (lambda (bb)
-        (bb-clone-replacing-lbls bb new-bbs replacement-lbl #f))
+        (let* ((new-bb (bb-clone-replacing-lbls bb new-bbs replacement-lbl #f))
+               (proc (entry-lbl->proc (bb-lbl-num new-bb)))
+               (new-bb-label (bb-label-instr new-bb)))
+          (if (and (not proc)
+                   (eq? (bb-label-kind new-bb) 'entry))
+            ;; we can have version of entry bb that are still marked as entry
+            ;; but does not refer to any actual entry block of a procedure, hence
+            ;; they need to be marked as simple label block
+            (bb-label-instr-set! new-bb
+              (make-label-simple
+                (label-lbl-num new-bb-label)
+                (gvm-instr-frame new-bb-label)
+                (gvm-instr-comment new-bb-label))))))
       new-bbs)
-
+    
     (if track-version-history?
         (decorate-cfg new-bbs))
 
@@ -4813,6 +5262,7 @@
     (for-each dump-proc rprocs)))
 
 (define (virtual.dump-cfg gvm-interpret-ctx port)
+  (define dumped-bbs (make-table 'test: eq?))
 
   ;; For generating visual representation of control flow graph with "dot".
 
@@ -5040,8 +5490,11 @@
 
     (define (dump-proc proc proc-index)
       (let ((x (proc-obj-code proc)))
-        (if (bbs? x)
-            (dump-proc-bbs proc proc-index x))))
+        (if (and (bbs? x)
+                 (not (table-ref dumped-bbs x #f)))
+            (begin
+              (dump-proc-bbs proc proc-index x)
+              (table-set! dumped-bbs x #t)))))
 
     (define (dump-proc-bbs proc proc-index bbs)
 
@@ -5338,7 +5791,7 @@
                              frame-rows))))
                  (bb-info
                   (append
-                   (if (member (bb-lbl-num bb) (bbs-entry-lbls-nums bbs))
+                   (if (= (bb-lbl-num bb) (proc-obj-entry-lbl proc))
                       (list (cons 'entry (format-gvm-obj proc #f)))
                       '())
                    (or (instr-comment-get (bb-label-instr bb) 'cfg-bb-info)
