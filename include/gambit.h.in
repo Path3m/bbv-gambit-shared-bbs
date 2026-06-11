@@ -6351,6 +6351,11 @@ if (___EXPECT_TRUE(___PROCEDUREP(___SELF))) \
   ___JUMP(___LABEL_ENTRY_GET(___SELF)) \
 ___ps->temp4=(___WORD)&___GLOSTRUCT(i,glo);___JUMPEXTPRM(___NOTHING,___ps->handler_not_proc_glo)}
 
+// for shared basic block appearing when bbs are globalized
+#define ___GOTO_SHARED(mlbl,glbl)___JUMPINT(___NOTHING,mlbl,glbl)
+#define ___IF_GOTO_SHARED(test,mlbl,glbl)if(test) ___GOTO_SHARED(mlbl,glbl)
+#define ___JUMPINT_SHARED(nargs,prc,lbl){nargs ___SM(___GOTO(lbl),___JUMP(prc))}
+
 #ifdef ___NOT_SAFE_CALLS
 #undef ___JUMPGENSAFE
 #undef ___JUMPGLOSAFE

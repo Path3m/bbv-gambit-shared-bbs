@@ -848,6 +848,7 @@
     (set! live-definition-queue '())
     (set! proc-queue '())
     (set! known-procs '())
+    (set! all-procs '())
 
     (restore-context
      (make-context 0 '() (list ret-var) '() (entry-poll) #f))
@@ -878,6 +879,7 @@
                       proc
                       (call-pattern val))
                      (add-constant-var var (make-obj proc))
+                     (set! all-procs (cons proc all-procs))
                      (set! const-procs (cons proc const-procs))))))))
      program)
 
@@ -904,6 +906,7 @@
                    #f)))   ;; standard
             (add-constant-var var (make-obj proc))
             (set-car! lst proc)
+            (set! all-procs (cons proc all-procs))
             (set! const-procs (cons proc const-procs))
             (loop1 (cdr lst)))))
 
@@ -992,11 +995,11 @@
       (let  ((c-procs 
                 (keep
                   (lambda (proc) (not (bbs? (proc-obj-code proc)))) 
-                  const-procs))
+                  all-procs))
              (scheme-procs (cons main-proc 
                                  (keep
                                     (lambda (proc) (bbs? (proc-obj-code proc))) 
-                                    const-procs))))
+                                    all-procs))))
         
         (if allow-globalized-bbs
           (begin
@@ -1015,6 +1018,7 @@
         (set! live-definition-queue '())
         (set! proc-queue '())
         (set! known-procs '())
+        (set! all-procs '())
 
         (clear-context)
 
@@ -1032,6 +1036,7 @@
 (define live-definition-queue '())
 (define proc-queue '())
 (define known-procs '())
+(define all-procs '())
 
 (define trace-indentation '())
 
@@ -1197,6 +1202,7 @@
                         (proc-obj-call-pat-set!
                          proc
                          (call-pattern val))
+                        (set! all-procs (cons proc all-procs))
                         proc)))
                  (bbs
                   (make-bbs)))

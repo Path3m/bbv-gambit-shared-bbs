@@ -45,7 +45,6 @@
     (set! targ-proc-lbl-tbl-ord        (queue-empty))
     (set! targ-debug-info-state        (make-debug-info-state))
     (set! targ-proc-ref                proc)
-    (set! targ-gvm-to-struct-lbls      (make-table))
 
     (if (proc-obj-primitive? proc)
         (targ-use-obj (string->symbol (proc-obj-name proc))))
@@ -101,30 +100,33 @@
       (set! targ-proc-bbs-layout 
         (if (bbs-layout? bbs-lay) bbs-lay #f))
       (set! targ-proc-lbl-counter 
-        (if (eq? bbs proc-zone)
-          (make-counter (bbs-next-lbl-num bbs))
-          (make-counter (length (zone-bb-lbls proc-zone))))))
+        (table-ref targ-glb-lbl-counters bbs #f)))
     
     (begin
       (set! targ-proc-entry-lbl   (bbs-entry-lbl-num bbs))
       (set! targ-proc-lbl-counter (make-counter (bbs-next-lbl-num bbs)))))
 
-  (let loop ((prev-gvm-instr #f)
-             (l (get-proc-code proc)))
-    (if (not (null? l))
-      (let ((pres-bb (code-bb (car l)))
-            (pres-gvm-instr (code-gvm-instr (car l)))
-            (pres-slots-needed (code-slots-needed (car l)))
-            (next-gvm-instr (if (null? (cdr l))
-                              #f
-                              (code-gvm-instr (cadr l)))))
+  (let ((proc-code (get-proc-code proc)))
+    (if (null? proc-code)
+      (let ()
+        (targ-gen-proc-empty 
+          (lbl-num->bb (proc-obj-entry-lbl proc) bbs)))
+      (let loop ((prev-gvm-instr #f)
+                 (l proc-code))
+        (if (not (null? l))
+          (let ((pres-bb (code-bb (car l)))
+                (pres-gvm-instr (code-gvm-instr (car l)))
+                (pres-slots-needed (code-slots-needed (car l)))
+                (next-gvm-instr (if (null? (cdr l))
+                                  #f
+                                  (code-gvm-instr (cadr l)))))
 
-        (targ-gen-gvm-instr pres-bb
-                            prev-gvm-instr
-                            pres-gvm-instr
-                            next-gvm-instr
-                            pres-slots-needed)
-        (loop pres-gvm-instr (cdr l))))))
+            (targ-gen-gvm-instr pres-bb
+                                prev-gvm-instr
+                                pres-gvm-instr
+                                next-gvm-instr
+                                pres-slots-needed)
+            (loop pres-gvm-instr (cdr l))))))))
 
 (define (targ-scan-c-procedure c-proc c-decls-queue)
 
@@ -229,6 +231,28 @@
 (define targ-inline-c-proc? #f)
 
 ;;;----------------------------------------------------------------------------
+;; A proc can be empty when the bbs is globalized and its code is 
+;; entirely hosted by another procedure, hence we have to create an entry for that proc
+;; in C and a jump to its actual entry point in the correct host
+(define (targ-gen-proc-empty entry-bb)
+  (let* ((label (bb-label-instr entry-bb))
+         (new-lbl-num (targ-new-lbl))
+         (slot-needed (frame-size (gvm-instr-frame label))))
+  (targ-gen-label-entry new-lbl-num
+                        (label-entry-nb-parms label)
+                        (label-entry-opts label)
+                        (label-entry-keys label)
+                        (label-entry-rest? label)
+                        (label-entry-closed? label)
+                        slot-needed)
+  (targ-gen-jump (make-lbl (label-lbl-num label))
+                 #f
+                 (label-entry-nb-parms label)
+                 #f
+                 #f
+                 #f)))
+
+;;;----------------------------------------------------------------------------
 
 ;; Information attached to a procedure
 
@@ -253,7 +277,7 @@
 
 (define targ-proc-bbs-layout      #f) ; layout of the bbs of the procedure being scanned
 (define targ-proc-ref             #f) ; a reference to the actual proc obj being scanned
-(define targ-gvm-to-struct-lbls #f)
+(define targ-entry-lbl-proc-tbl   #f) ; (entry-lbl -> proc) mapping
 
 ;; Emit a piece of code
 
@@ -267,7 +291,6 @@
   (targ-emit-label lbl #f #f))
 
 (define (targ-emit-label-shared lbl)
-
   (targ-emit-label lbl 'shared (vector lbl)))
 
 (define (targ-emit-label-entry lbl nb-parms label-descr)
@@ -288,8 +311,16 @@
 ;; Add a label to the code stream
 
 (define (targ-emit-label lbl class info)
+  (define lbl-is-shared?
+    (and allow-globalized-bbs
+         (lbl-num->bb lbl (proc-obj-code targ-proc-ref))
+         (or (eq? class 'shared)
+             (let ((zone (lbl-num->zone lbl targ-proc-bbs-layout)))
+               (or (entry-lbl-host-shared? lbl zone)
+                   (return-lbl-host-shared? lbl zone))))))
+
   (let ((x (targ-get-lbl lbl)))
-    (if (eq? class 'shared)
+    (if lbl-is-shared?
       (add-shared-label-ref lbl x))
     (targ-emit (cons 'label x))
     (targ-add-label x class info)))
@@ -382,8 +413,6 @@
 
         (targ-emit (targ-adjust-stack sn))
 
-;;        (targ-repr-exit-block! lbl)
-
         (targ-emit
          (append (list (string-append
                         (if targ-combine-checks? ;;TODO: remove when transition to combined checks
@@ -396,8 +425,6 @@
                        (targ-ref-lbl-val lbl))
                  (if heap (list (+ targ-msection-fudge heap)) '()) ;; TODO: why addition of targ-msection-fudge?
                  (if ssb (list ssb) '())))
-
-;;        (targ-repr-end-block!)
 
         (targ-gen-label-return* lbl 'return-internal)
 
@@ -587,36 +614,32 @@
     ((label)
      (set! targ-proc-entry-frame targ-proc-exit-frame)
      (targ-start-bb (frame-size targ-proc-exit-frame))
-     (case (label-kind gvm-instr)
-       ((simple)
-        (if (and targ-proc-bbs-layout 
-                 (bb-host-entry? bb-instr (bb->zone bb-instr targ-proc-bbs-layout)))
-          ;; bb is simple label BUT is entry of another host
-          (targ-gen-label-shared (label-lbl-num gvm-instr) 
-                                 sn)
-          ;; is simple label and the bb is not the entry of another host 
-          (targ-gen-label-simple (label-lbl-num gvm-instr) 
-                                 sn)))
-       ((entry)
-        (targ-gen-label-entry (label-lbl-num gvm-instr)
-                              (label-entry-nb-parms gvm-instr)
-                              (label-entry-opts gvm-instr)
-                              (label-entry-keys gvm-instr)
-                              (label-entry-rest? gvm-instr)
-                              (label-entry-closed? gvm-instr)
-                              sn))
-       ((return)
-        (targ-gen-label-return (label-lbl-num gvm-instr)
+     (let ((lbl-num (label-lbl-num gvm-instr)))
+      (case (label-kind gvm-instr)
+        ((simple)
+         (if (and targ-proc-bbs-layout 
+                  (simple-lbl-host-shared? lbl-num (lbl-num->zone lbl-num targ-proc-bbs-layout)))
+           ;; bb is simple label BUT is entry of another host
+           (targ-gen-label-shared lbl-num sn)
+           ;; is simple label and the bb is not the entry of another host 
+           (targ-gen-label-simple lbl-num sn)))
+        ((entry)
+         (targ-gen-label-entry lbl-num
+                               (label-entry-nb-parms gvm-instr)
+                               (label-entry-opts gvm-instr)
+                               (label-entry-keys gvm-instr)
+                               (label-entry-rest? gvm-instr)
+                               (label-entry-closed? gvm-instr)
                                sn))
-       ((task-entry)
-        (targ-gen-label-task-entry (label-lbl-num gvm-instr)
-                                   sn))
-       ((task-return)
-        (targ-gen-label-task-return (label-lbl-num gvm-instr)
-                                    sn))
-       (else
-        (compiler-internal-error
-          "targ-gen-gvm-instr, unknown label kind"))))
+        ((return)
+         (targ-gen-label-return lbl-num sn))
+        ((task-entry)
+         (targ-gen-label-task-entry lbl-num sn))
+        ((task-return)
+         (targ-gen-label-task-return lbl-num sn))
+        (else
+         (compiler-internal-error
+           "targ-gen-gvm-instr, unknown label kind")))))
 
     ((apply)
      (if (not (targ-apply-ifjump-optimization? gvm-instr next-gvm-instr))
@@ -642,8 +665,7 @@
            (poll? (ifjump-poll? gvm-instr)))
        (if (targ-apply-ifjump-optimization? prev-gvm-instr gvm-instr)
            (let ((not? (eq? test **not-proc-obj)))
-             (targ-gen-ifjump bb-instr
-                              (apply-prim prev-gvm-instr)
+             (targ-gen-ifjump (apply-prim prev-gvm-instr)
                               (apply-opnds prev-gvm-instr)
                               (apply-loc prev-gvm-instr)
                               not?
@@ -651,8 +673,7 @@
                               (if not? true false)
                               poll?
                               (next-lbl)))
-           (targ-gen-ifjump bb-instr
-                            test
+           (targ-gen-ifjump test
                             opnds
                             #f ;; loc
                             #f ;; not?
@@ -669,8 +690,7 @@
                       (next-lbl)))
 
     ((jump)
-     (targ-gen-jump bb-instr
-                    (jump-opnd gvm-instr)
+     (targ-gen-jump (jump-opnd gvm-instr)
                     (jump-ret gvm-instr)
                     (jump-nb-args gvm-instr)
                     (jump-poll? gvm-instr)
@@ -941,52 +961,8 @@
 (define (targ-gen-copy opnd loc sn)
   (if opnd
     (targ-emit
-     (targ-loc loc (targ-opnd opnd)))
-;;    (targ-emit (targ-loc loc (targ-opnd (make-obj 1234567))));***********************
-)
+     (targ-loc loc (targ-opnd opnd))))
   (targ-heap-reserve-and-check 0 sn))
-
-'(;;
-  (if targ-repr-enabled?
-
-    (if (and (or (reg? opnd) (stk? opnd))
-             (or (reg? loc) (stk? loc)))
-      (let* ((loc-descrs
-              (targ-block-loc-descrs targ-repr-current-block))
-             (i
-              (targ-repr-loc->index opnd))
-             (descr
-              (stretchable-vector-ref loc-descrs i))
-             (have
-              (targ-repr-have-reprs descr)))
-        (if (targ-repr-empty? have)
-
-          (targ-emit
-            (targ-loc loc (targ-opnd opnd)))
-
-          (let ((j (targ-repr-loc->index loc)))
-            (let loop1 ((repr targ-repr-boxed))
-              (if (< repr targ-repr-nb-reprs)
-                (begin
-                  (if (targ-repr-member? repr have)
-                    (targ-emit
-                      (if (= repr targ-repr-boxed)
-                        (targ-repr-loc-boxed loc (targ-repr-opnd-boxed opnd))
-                        (let ((type (vector-ref targ-repr-types (- repr 1))))
-                          (list (string-append "SET_" type)
-                                (targ-repr-unboxed-loc->code loc repr)
-                                (targ-repr-unboxed-loc->code opnd repr))))))
-                  (loop1 (+ repr 1)))))
-            (stretchable-vector-set! loc-descrs j
-              (targ-repr-have-reprs-set
-                (stretchable-vector-ref loc-descrs j)
-                have)))))
-
-      (targ-emit
-        (targ-loc loc (targ-opnd opnd))))
-
-    (targ-emit
-      (targ-loc loc (targ-opnd opnd)))))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -1036,7 +1012,7 @@
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
-(define (targ-gen-ifjump bb-instr test opnds loc not? true-lbl false-lbl poll? next-lbl)
+(define (targ-gen-ifjump test opnds loc not? true-lbl false-lbl poll? next-lbl)
   (let ((x (proc-obj-test test)))
     (if x
 
@@ -1045,9 +1021,11 @@
 
         (define (gen-if not? branch-lbl fall-lbl)
           (let ((fs (frame-size targ-proc-exit-frame))
-                (pres-host targ-proc-ref)
-                (next-host (if targ-proc-bbs-layout
+                (branch-host (if targ-proc-bbs-layout
                         (zone-host (lbl-num->zone branch-lbl targ-proc-bbs-layout))
+                        targ-proc-ref))
+                (fall-host (if targ-proc-bbs-layout
+                        (zone-host (lbl-num->zone fall-lbl targ-proc-bbs-layout))
                         targ-proc-ref)))
             (if (or (not args-flo?)
                     (begin
@@ -1064,13 +1042,13 @@
             (if (and loc not?)
                 (targ-emit
                  (targ-loc loc (targ-opnd (make-obj false-object)))))
-            (if (eq? pres-host next-host)
+            (if (eq? targ-proc-ref branch-host)
               (targ-emit
                 (list "GOTO" (targ-ref-lbl-goto branch-lbl)))
                 
-              (targ-emit-jump-to-shared 
-                next-host
-                branch-lbl))
+              (targ-emit 
+                (cons "GOTO_SHARED"
+                  (targ-make-shared-branch-args branch-host branch-lbl))))
             (targ-emit
               '("END_IF"))
             (if (and loc (not not?))
@@ -1078,12 +1056,12 @@
                  (targ-loc loc (targ-opnd (make-obj false-object)))))
 
             (if (not (eqv? fall-lbl next-lbl))
-              (if (eq? pres-host next-host)
+              (if (eq? targ-proc-ref fall-host)
                 (targ-emit
                   (list "GOTO" (targ-ref-lbl-goto fall-lbl)))
-                (targ-emit-jump-to-shared
-                  next-host
-                  fall-lbl)))))
+                (targ-emit 
+                  (cons "GOTO_SHARED"
+                    (targ-make-shared-branch-args fall-host fall-lbl)))))))
 
         (if (eqv? true-lbl next-lbl)
           (gen-if #t false-lbl true-lbl)
@@ -1289,7 +1267,7 @@
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
-(define (targ-gen-jump bb-instr opnd ret nb-args poll? safe? next-lbl)
+(define (targ-gen-jump opnd ret nb-args poll? safe? next-lbl)
 
   (if ret ;; a return address needs to be passed?
       (begin
@@ -1327,11 +1305,10 @@
                 ;; to the partition of the bbs, we can find the sub-bbs from the bb lbls
 
                (let* ((n (lbl-num opnd))
-                      (pres-host targ-proc-ref)
                       (next-host (if targ-proc-bbs-layout
                         (zone-host (lbl-num->zone n targ-proc-bbs-layout))
-                        pres-host)))
-                  (if (eq? pres-host next-host) ; jumping in the same host
+                        targ-proc-ref)))
+                  (if (eq? targ-proc-ref next-host) ; jumping in the same host
                     (if (and next-lbl (= next-lbl n)) ; fall through?
                       (targ-emit set-nargs)
                       (targ-emit
@@ -1341,7 +1318,8 @@
 
                     (targ-emit-jump-to-shared
                       next-host
-                      n))))
+                      n
+                      set-nargs))))
 
               ((and (obj? opnd)
                     (proc-obj? (obj-val opnd))
@@ -1398,18 +1376,24 @@
       #f)))
 
 ;;;----------------------------------------------------------------------------
-(define (targ-emit-jump-to-shared next-host lbl)
+(define (targ-make-shared-branch-args next-host lbl)
   (let ((x (targ-use-prc next-host #f)) ;; jumping to a different host
         (unique-name (targ-unique-name next-host))) ; name of the label ?
-    (targ-emit
-      (list "JUMPINT"
-            '("NOTHING")
-            (list 'shared (cadr x) lbl)
-            (list 'glb-shared lbl unique-name)))))
+    (list 
+      (list 'shared lbl (cadr x))
+      (list 'glb-shared lbl unique-name))))
+
+
+(define (targ-emit-jump-to-shared next-host lbl set-nargs)
+  (targ-emit
+    (cons "JUMPINT_SHARED"
+      (cons
+        (or set-nargs '("NOTHING"))
+        (targ-make-shared-branch-args next-host lbl)))))
 
 ;;;----------------------------------------------------------------------------
 
-'(;;
+#| '(;;
 
 (define targ-repr-enabled? #f)
 (set! targ-repr-enabled? #t)
@@ -2274,8 +2258,14 @@
                (clo-index opnd)))
 
         ((lbl? opnd)
-         (let ((n (lbl-num opnd)))
-           (list "LBL" (targ-ref-lbl-val n))))
+         (let* ((n (lbl-num opnd))
+                (host (if allow-globalized-bbs
+                           (zone-host (lbl-num->zone n targ-proc-bbs-layout))
+                           targ-proc-ref)))
+            (if (eq? host targ-proc-ref)
+              (list "LBL" (targ-ref-lbl-val n))
+              (let ((x (targ-use-prc host #f)))
+                (list 'shared n (cadr x))))))
 
         ((obj? opnd)
          (targ-use-obj (obj-val opnd)))
@@ -2348,7 +2338,7 @@
 
 (define (targ-loc-flo loc val) ; store unboxed flonum to GVM location
   (targ-repr-loc loc val targ-repr-f64))
-)
+) |#
 
 ;;;----------------------------------------------------------------------------
 
@@ -2377,8 +2367,14 @@
                (clo-index opnd)))
 
         ((lbl? opnd)
-         (let ((n (lbl-num opnd)))
-           (list "LBL" (targ-ref-lbl-val n))))
+         (let* ((n (lbl-num opnd))
+                (host (if allow-globalized-bbs
+                    (zone-host (lbl-num->zone n targ-proc-bbs-layout))
+                    targ-proc-ref)))
+            (if (eq? host targ-proc-ref)
+              (list "LBL" (targ-ref-lbl-val n))
+              (let ((x (targ-use-prc host #f)))
+                (list 'shared n (cadr x))))))
 
         ((obj? opnd)
          (targ-use-obj (obj-val opnd)))
@@ -2504,7 +2500,7 @@
 (set! targ-use-c-fp-constants? #t)
 
 (define targ-fp-cache-enabled? #f)
-(set! targ-fp-cache-enabled? #t)
+(set! targ-fp-cache-enabled? #f) ; disable smart boxing / unboxing of floating point
 
 (define (targ-fp-cache-init)
   (set! targ-fp-cache (vector 0 '#() 0)))

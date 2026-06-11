@@ -375,11 +375,14 @@
 
             (let ((bbs-lay (build-bbs-layout bbs bbs-procs)))
               (table-set! targ-bbs-layouts bbs bbs-lay)
+              (table-set! targ-glb-lbl-counters bbs
+                (make-counter (bbs-next-lbl-num bbs)))
+
               (bbs-layout-for-each-zone
                 (lambda (zone)
                   (let* ((host (zone-host zone))
                          (hosted-zones (table-ref targ-host-shared-zones host (queue-empty))))
-                    (if (owned-by? zone host)
+                    (if (host-entry-point? zone host)
                       (queue-force-push-head! hosted-zones zone)
                       (queue-put! hosted-zones zone))
                     (table-set! targ-host-shared-zones host hosted-zones)))
@@ -449,6 +452,7 @@
 (define targ-bbs-layouts #f)
 (define targ-host-shared-zones #f)
 (define targ-shared-labels #f)
+(define targ-glb-lbl-counters #f)
 
 (define targ-module-rd-res #f) ; set of resources read from
 (define targ-module-wr-res #f) ; set of resources written to
@@ -481,6 +485,7 @@
   (set! targ-bbs-layouts (make-table 'test: eq?))
   (set! targ-host-shared-zones (make-table 'test: eq?))
   (set! targ-shared-labels (make-table))
+  (set! targ-glb-lbl-counters (make-table 'test: eq?))
   #f)
 
 (define (targ-heap-end!)
@@ -504,6 +509,7 @@
   (set! targ-bbs-layouts #f)
   (set! targ-host-shared-zones #f)
   (set! targ-shared-labels #f)
+  (set! targ-glb-lbl-counters #f)
   #f)
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -543,6 +549,7 @@
   (table-set! targ-shared-labels lbl lbl-struct))
 
 (define (print-proc-code proc)
+  (pp `(*** ,(proc-obj-name proc) : entry-lbl=,(proc-obj-entry-lbl proc)))
   (for-each
     (lambda (code-obj)
       (write-gvm-instr 
@@ -551,7 +558,8 @@
         (current-output-port) 
         (code-bb code-obj))
       (newline))
-    (get-proc-code proc)))
+    (get-proc-code proc))
+  (newline))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -2418,11 +2426,11 @@
     (targ-display "_")
     (targ-display-c-id name))
 
-  (define (shared-label-addr proc-num-cell lbl)
+  (define (shared-label-addr lbl proc-num-cell)
     (let* ((lbl-num-cell (targ-lbl-num (get-shared-label-of lbl)))
-           (shared-lbl-addr (+ (cdr proc-num-cell) (cdr lbl-num-cell))))
+           (lbl-addr (+ (cdr proc-num-cell) (cdr lbl-num-cell))))
       (targ-display-prefixed "MLBL")
-      (targ-code-args (list shared-lbl-addr))))
+      (targ-code-args (list lbl-addr))))
   
   (define (goto-shared-lbl lbl name)
     (let ((lbl-num-cell (targ-lbl-num (get-shared-label-of lbl))))

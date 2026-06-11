@@ -1087,8 +1087,9 @@
   bb-lbls
   code-lst
   host ;; procedure that will host the code of the shared zone
-  host-entries ;; mapping from bb -> other host that make a jump to that bb
-  host-exits ;; mapping from bb -> other host that is jumped to from that bb
+  simple-shared ;; mapping from simple labeled bb -> other host that make a jump to that bb
+  entry-shared
+  return-shared
   )
 
 (define (zone-name obj)
@@ -1103,11 +1104,23 @@
               (string-concatenate (list (proc-obj-name proc) "___")))
             procs))))))
 
-(define (lbl-host-entry? lbl zone)
-  (table-ref (zone-host-entries zone) lbl #f))
+(define (simple-lbl-host-shared? lbl zone)
+  (table-ref (zone-simple-shared zone) lbl #f))
 
-(define (bb-host-entry? bb zone)
-  (lbl-host-entry? (bb-lbl-num bb) zone))
+(define (simple-bb-host-shared? bb zone)
+  (simple-lbl-host-shared? (bb-lbl-num bb) zone))
+
+(define (entry-lbl-host-shared? lbl zone)
+  (table-ref (zone-entry-shared zone) lbl #f))
+
+(define (entry-bb-host-shared? bb zone)
+  (entry-lbl-host-shared? (bb-lbl-num bb) zone))
+
+(define (return-lbl-host-shared? lbl zone)
+  (table-ref (zone-return-shared zone) lbl #f))
+
+(define (return-bb-host-shared? bb zone)
+  (return-lbl-host-shared? (bb-lbl-num bb) zone))
 
 (define (shared-zone? obj)
   (and (zone? obj)
@@ -1136,21 +1149,15 @@
     (else
       (error procedure-for-chosing-host "-- can't find that procedure for chosing zone host"))))
 
-(define (owned-by? zone proc)
-  (and (null? (cdr (zone-procs zone))) ; accessible from only one proc
-       (eq? (car (zone-procs zone)) proc))) ; the root proc of the zone is the one passed as argument
+(define (host-entry-point? zone proc)
+  ;; a zone is the entry point of a proc's host if its host is the proc 
+  ;; and it contains the entry point of the proc
+  (and (eq? (zone-host zone) proc)
+       (member (proc-obj-entry-lbl proc) (zone-bb-lbls zone))))
 
 (define (write-zone zone options port)
   (define (spaces)
     (write "    " port))
-  
-  (define (write-host-exit lbl lbl/proc-lst)
-    (spaces)
-    (spaces)
-    (write lbl port)
-    (write " -> " port)
-    (write (map (lambda (lbl/proc) `(,(car lbl/proc):,(proc-obj-name (cdr lbl/proc)))) lbl/proc-lst))
-    (newline port))
 
   (define (write-host-entry lbl lbl/proc-lst)
     (spaces)
@@ -1160,7 +1167,11 @@
     (write lbl port)
     (newline port))
 
-  (write " ZONE BEGIN { " port)
+  (write " ZONE " port)
+  (let ((index? (assq 'index: options)))
+    (if index?
+      (write (cdr index?) port)))
+  (write " BEGIN {" port)
   (newline port)
 
   (let ((proc-names (map proc-obj-name (zone-procs zone))))
@@ -1180,14 +1191,19 @@
   (newline port)
 
   (spaces)
-  (write "entries from other host:")
+  (write "shared entry label:")
   (newline port)
-  (table-for-each write-host-entry (zone-host-entries zone))
+  (table-for-each write-host-entry (zone-entry-shared zone))
 
   (spaces)
-  (write "exits to other host:")
+  (write "shared return label:")
   (newline port)
-  (table-for-each write-host-exit (zone-host-exits zone))
+  (table-for-each write-host-entry (zone-return-shared zone))
+
+  (spaces)
+  (write "shared simple label:")
+  (newline port)
+  (table-for-each write-host-entry (zone-simple-shared zone))
   
   (write "} ZONE END " port)
   (newline port))
@@ -1203,6 +1219,7 @@
 (define-type bbs-layout
   zones ;; the vector of the zone of code in the bbs, defined by the reachability from procedure roots
   bb-locs ;; a mapping of lbl -> zones index ; the localisation of a bb, the zone it belongs to
+  entry-lbl->proc ; mapping of entry-lbl to the procedure of which they are the entry point
   )
 
 (define (nb-of-zones bbs-lay)
@@ -1247,34 +1264,29 @@
 ;; Printing a bbs-layout
 (define (write-bbs-layout bbs-lay options port)
   
-  (table-for-each
-    (lambda (bb-lbl id)
-      (let ((procs (zone-procs
-              (stretchable-vector-ref (bbs-layout-zones bbs-lay) id))))      
-        (write `(block: ,bb-lbl in ,(map proc-obj-name procs)) port)
-        (newline port)))
-    (bbs-layout-bb-locs bbs-lay))
-
-  (newline port)
-  (bbs-layout-for-each-zone
-    (lambda (zone) 
-      (write-zone zone options port)
+  (when (assq 'show-bb-locs options)
+    (table-for-each
+      (lambda (bb-lbl id)
+        (let ((procs (zone-procs
+                (stretchable-vector-ref (bbs-layout-zones bbs-lay) id))))      
+          (write `(block: ,bb-lbl in ,(map proc-obj-name procs)) port)
+          (newline port)))
+      (bbs-layout-bb-locs bbs-lay))
+    (newline port))
+  
+  (stretchable-vector-for-each
+    (lambda (zone i) 
+      (write-zone zone (cons (cons 'index: i) options) port)
       (newline port)) 
-    bbs-lay))
+    (bbs-layout-zones bbs-lay)))
 
-;; Buidling a bbs layout
+;; constructor for a bbs layout
+;; WARNING : assume `bbs-determine-ref!` was run on the given bbs
 (define (build-bbs-layout bbs bbs-procs) 
   (define entry-lbl->proc (make-entry-lbl-to-proc-map bbs-procs))
   
   (define bb-locs (make-table))
   (define zones #f)
-
-  (define (get-all-successors bb)
-    (let ((jump-ret (bb-jump-return bb))
-          (direct-successors (bb-successors bb)))
-      (if (null? jump-ret)
-        direct-successors
-        (cons (car jump-ret) direct-successors))))
 
   (define (dfs-fill-bb-locs! current-root bb-lbl)
     (let* ((roots? (table-ref bb-locs bb-lbl #f))
@@ -1286,7 +1298,7 @@
         (table-set! bb-locs bb-lbl new-roots)
         (map
           (lambda (lbl) (dfs-fill-bb-locs! current-root lbl))
-          (get-all-successors (lbl-num->bb bb-lbl bbs))))))
+          (bb-references (lbl-num->bb bb-lbl bbs))))))
   
   (define (make-zone-vector!) 
     ;; reverting the mapping : create the actual code region,
@@ -1306,8 +1318,9 @@
                       (list lbl) ;; label of blocks in that zone
                       (queue-empty) ;; list of code instruction
                       #f ;; procedure whose host will contain the code of the zone
-                      (make-table) ;; bb that are entry to the host
-                      (make-table) ;; bb that are exit out of the host
+                      (make-table) ;; simple label bb that are jumped to from other host
+                      (make-table) ;; entry point bb that are jumped to from other host
+                      (make-table) ;; return point bb that are set as return in other host
                       )))
               (table-set! prc-entry-lbls-to-index prc-entry-lbls new-zone-index)
               (table-set! bb-locs lbl new-zone-index)
@@ -1322,33 +1335,79 @@
       bb-locs)
     zone-vector)
 
-  (define (fill-zone-entries-exits! zone)
-    ;; are roots of the sub bbs the blocks which have a parent that
-    ;; is not in the zone
-    (define (host-of lbl)
-      (cons lbl 
-            (zone-host 
-              (stretchable-vector-ref 
-                zones 
-                (table-ref bb-locs lbl #f)))))
+  (define (fill-zone-shared-tables! zone)
+    (define (zone-of lbl)
+      (stretchable-vector-ref 
+        zones 
+        (table-ref bb-locs lbl #f)))
 
-    (define (keep-other-host lbl/host-proc-lst)
-      (keep
-        (lambda (lbl/host-prc) 
-          (not (eq? (zone-host zone) (cdr lbl/host-prc)))) 
-        lbl/host-proc-lst))
+    ;(define (keep-other-host lbl/host-proc-lst)
+    ;  (let ((current-host (zone-host zone)))
+    ;    (keep
+    ;      (lambda (lbl/host-prc) 
+    ;        (not (eq? current-host (cdr lbl/host-prc)))) 
+    ;      lbl/host-proc-lst)))
+    
+    ;(define (return-in-other-host? bb bb-host)
+    ;  (let ((branch (bb-branch-instr bb)))
+    ;    (and (eq? (gvm-instr-kind branch) 'jump)
+    ;         (let* ((ret-lbl (jump-ret branch))
+    ;                (ret-lbl/host (and ret-lbl (host-of ret-lbl))))
+    ;            (and ret-lbl/host 
+    ;                 (not (eq? (cdr ret-lbl/host) bb-host))
+    ;                 (cons ret-lbl (cdr (zone-of ret-lbl))))))))
 
     (for-each
       (lambda (bb)
-        (let ((bb-lbl (bb-lbl-num bb))
-              (diff-origin-hosts
-                  (keep-other-host (map host-of (bb-precedents bb))))
-              (diff-target-hosts
-                  (keep-other-host (map host-of (get-all-successors bb)))))
-          (if (pair? diff-origin-hosts)
-            (table-set! (zone-host-entries zone) bb-lbl diff-origin-hosts))
-          (if (pair? diff-target-hosts)
-            (table-set! (zone-host-exits zone) bb-lbl diff-target-hosts))))
+        (let* ((bb-lbl (bb-lbl-num bb))
+               (bb-zone (zone-of bb-lbl))
+               (bb-host (zone-host bb-zone))
+               (proc (entry-lbl->proc bb-lbl))
+               (fully-hosted-proc-entry? 
+                  (and proc (not (eq? proc bb-host)))))
+          
+          (if fully-hosted-proc-entry?
+            (let* ((entry-shared-tbl (zone-entry-shared bb-zone))
+                   (parent-hosts (table-ref entry-shared-tbl bb-lbl '())))
+              (table-set! entry-shared-tbl bb-lbl (cons (cons 'entry proc) parent-hosts))))
+
+          (for-each
+            (lambda (ref-lbl)
+              (let ((ref-zone (zone-of ref-lbl)))
+                (if (not (eq? bb-host (zone-host ref-zone)))
+                  (let* ((tbl-to-update
+                          (case (bb-label-kind (lbl-num->bb ref-lbl bbs))
+                            ((simple)             (zone-simple-shared ref-zone))
+                            ((entry task-entry)   (zone-entry-shared ref-zone))
+                            ((return task-return) (zone-return-shared ref-zone))
+                            (else (compiler-internal-error "build-bbs-layout, unknown label kind"))))
+                         (parent-hosts (table-ref tbl-to-update ref-lbl '())))
+                    (table-set! tbl-to-update ref-lbl (cons (cons bb-lbl bb-host) parent-hosts))))))
+            (bb-references bb))
+
+          ;; look if bb can be "jumped to" from another host
+          ;(let ((diff-origin-hosts
+          ;        (keep-other-host (map host-of (bb-precedents bb)))))
+          ;  (case (bb-label-kind bb)
+          ;    ((entry)
+          ;      (let* ((proc (entry-lbl->proc bb-lbl))
+          ;             (entry-of-fully-hosted-prc? 
+          ;              (and proc (not (eq? proc (zone-host zone))))))
+          ;        (if (or entry-of-fully-hosted-prc?
+          ;                (pair? diff-origin-hosts))
+          ;          (table-set! (zone-entry-shared zone) bb-lbl diff-origin-hosts))))
+          ;    ((simple)
+          ;      (if (pair? diff-origin-hosts)
+          ;        (table-set! (zone-simple-shared zone) bb-lbl diff-origin-hosts)))))
+          ;
+          ;; look if bb set return address to another host and mark the return as shared in the target host
+          ;(let* ((bb-lbl/host (host-of (bb-lbl-num bb)))
+          ;       (lbl/zone (return-in-other-host? bb (cdr bb-lbl/host))))
+          ;  (if lbl/zone
+          ;    (let* ((return-shared (zone-return-shared (cdr lbl/zone)))
+          ;           (prec-hosts (table-ref return-shared (car lbl/zone) '())))
+          ;      (table-set! return-shared (car lbl/zone) (cons bb-lbl/host prec-hosts)))))
+          ))
       (map
         (lambda (lbl) 
           (lbl-num->bb lbl bbs)) 
@@ -1382,7 +1441,7 @@
   (bbs-for-each-bb
     (lambda (bb)
       (if (not (table-ref bb-locs (bb-lbl-num bb) #f))
-        (error (bb-lbl-num bb) "is a bb lbl but is not found in the bb loc")))
+        (error (bb-lbl-num bb) `(bb lbl in the bbs but without location in the bbs-layout : in procedure "build-bbs-layout"))))
     bbs)
 
   ;; initialize the vector of zone
@@ -1390,13 +1449,13 @@
  
   ;; fill the tables of host entries and exit
   (stretchable-vector-for-each
-    (lambda (zone i) (fill-zone-entries-exits! zone))
+    (lambda (zone i) (fill-zone-shared-tables! zone))
     zones)
 
   ;; fill the list of code-obj for each zone
   (dispatch-bbs-code-among-zones!)
 
-  (make-bbs-layout zones bb-locs))
+  (make-bbs-layout zones bb-locs entry-lbl->proc))
 
 ;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 ;;
@@ -2426,16 +2485,19 @@
     ;; question is what is the difference between the ordering on the host and the ordering on the zone ?
     ;; ordering is correct, but the root of the main proc is put back in the ordered blocks queue at the end of the process due to the foreach entry-lbls loop
     (define (same-host? lbl-lst)
-      (let ((get-host (lambda (lbl) (zone-host (lbl-num->zone lbl bbs-lay)))))
-        (or (not allow-globalized-bbs)
-            (let loop ((first-host (get-host (car lbl-lst)))
-                       (l          (cdr lbl-lst)))
-              (cond 
-                ((and (pair? l)
-                      (eq? first-host (get-host (car l))))
-                  (loop first-host (cdr l)))
-                ((null? l) #t)
-                (else      #f))))))
+      (if (null? lbl-lst)
+        #t
+
+        (let ((get-zone (lambda (lbl) (lbl-num->zone lbl bbs-lay))))
+          (or (not allow-globalized-bbs)
+              (let loop ((first-zone (get-zone (car lbl-lst)))
+                         (l          (cdr lbl-lst)))
+                (cond 
+                  ((and (pair? l)
+                        (eq? first-zone (get-zone (car l))))
+                    (loop first-zone (cdr l)))
+                  ((null? l) #t)
+                  (else      #f)))))))
 
     ;; test if a block had already been seen 
     (define (seen-lbl? lbl)
@@ -4026,19 +4088,7 @@
 
     (bbs-for-each-bb
       (lambda (bb)
-        (let* ((new-bb (bb-clone-replacing-lbls bb new-bbs replacement-lbl #f))
-               (proc (entry-lbl->proc (bb-lbl-num new-bb)))
-               (new-bb-label (bb-label-instr new-bb)))
-          (if (and (not proc)
-                   (eq? (bb-label-kind new-bb) 'entry))
-            ;; we can have version of entry bb that are still marked as entry
-            ;; but does not refer to any actual entry block of a procedure, hence
-            ;; they need to be marked as simple label block
-            (bb-label-instr-set! new-bb
-              (make-label-simple
-                (label-lbl-num new-bb-label)
-                (gvm-instr-frame new-bb-label)
-                (gvm-instr-comment new-bb-label))))))
+        (bb-clone-replacing-lbls bb new-bbs replacement-lbl #f))
       new-bbs)
     
     (if track-version-history?
