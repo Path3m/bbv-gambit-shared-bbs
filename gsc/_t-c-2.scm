@@ -245,6 +245,10 @@
                         (label-entry-rest? label)
                         (label-entry-closed? label)
                         slot-needed)
+  (targ-emit (list 'append
+      (list "DEF_GLBL"
+            (targ-make-glbl "" targ-proc-unique-name))
+      #\newline))
   (targ-gen-jump (make-lbl (label-lbl-num label))
                  #f
                  (label-entry-nb-parms label)
@@ -831,6 +835,23 @@
 
     (dispatch-on-nb-args nb-req)
 
+    #|(let ((proc (if allow-globalized-bbs 
+                      ((bbs-layout-entry-lbl->proc targ-proc-bbs-layout) lbl) 
+                      targ-proc-ref)))
+        (cond
+          ((not proc)) 
+          ((eq? proc targ-proc-ref) ; lbl is entry-lbl of current proc
+           (targ-emit (list 'append
+                            (list "DEF_GLBL"
+                                  (targ-make-glbl "" targ-proc-unique-name))
+                            #\newline)))
+          (else
+            (let ((unique-name (targ-unique-name proc)))
+              (targ-emit (list 'append
+                                (list "DEF_GLBL"
+                                      (targ-make-glbl "" unique-name))
+                                #\newline))))))|#
+
     (if (= lbl targ-proc-entry-lbl)
       (targ-emit (list 'append
                        (list "DEF_GLBL"
@@ -979,9 +1000,16 @@
         (close (cdr parms*) (targ-sn-loc loc sn**))
         (let* ((x (targ-opnd loc))
                (elements (map targ-opnd opnds))
-               (n (length elements)))
-          (targ-emit
-            (list "BEGIN_SETUP_CLO" n x (targ-ref-lbl-val lbl)))
+               (n (length elements))
+               (lbl-host (if allow-globalized-bbs
+                              (zone-host (lbl-num->zone lbl targ-proc-bbs-layout))
+                              targ-proc-ref)))
+          (if (eq? targ-proc-ref lbl-host)
+            (targ-emit
+              (list "BEGIN_SETUP_CLO" n x (targ-ref-lbl-val lbl)))
+            (let ((x (targ-use-prc lbl-host #f)))
+              (targ-emit
+                (list "BEGIN_SETUP_CLO_SHARED" n x (list 'shared lbl (cadr x))))))
           (for-each-index (lambda (elem i)
                             (targ-emit
                               (list "ADD_CLO_ELEM" i elem)))
