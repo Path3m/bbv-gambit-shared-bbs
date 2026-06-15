@@ -2046,9 +2046,7 @@
                     ;; bb-lbl is just for debug purpose
                     (list "DEF_LBL_SHARED"
                           host
-                          (targ-lbl-num lbl)
-                          #;(targ-make-glbl (targ-lbl-num lbl)
-                                          unique-name))))
+                          (targ-lbl-num lbl))))
                  (else
                   (compiler-internal-error
                    "targ-dump-prc, unknown label kind"))))))

@@ -986,11 +986,8 @@
             (newline info-port)
             (newline info-port)))
 
-      ;; TODO ; should be useless to perform bbs-purify here, we could only have an assignement ?
-      ;; what changes are made between the versionning global and the versionning local ?
-      ;;(proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
       (proc-obj-entry-lbl-set! main-proc (car (bbs-entry-lbls-nums *bbs*)))
-      (proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc)))
+      (proc-obj-code-set! main-proc (bbs-purify *bbs* (list main-proc) #t (not allow-globalized-bbs)))
 
       (let  ((c-procs 
                 (keep
@@ -1004,7 +1001,7 @@
         (if allow-globalized-bbs
           (begin
             (set! *bbs* (procs-bbs-union! scheme-procs))
-            (let ((glb-bbs-purified (bbs-purify *bbs* scheme-procs)))
+            (let ((glb-bbs-purified (bbs-purify *bbs* scheme-procs #t #t)))
               (for-each 
                 (lambda (proc) (proc-obj-code-set! proc glb-bbs-purified))
                 scheme-procs))))
@@ -1235,7 +1232,7 @@
                   (do-body))
                   
               (proc-obj-entry-lbl-set! proc entry-lbl-num)
-              (proc-obj-code-set! proc (bbs-purify *bbs* (list proc))) 
+              (proc-obj-code-set! proc (bbs-purify *bbs* (list proc) #t (not allow-globalized-bbs))) 
 
               (set! proc-queue p-proc-queue)
               (set! known-procs p-known-procs)
