@@ -1432,18 +1432,12 @@
     
   bbs-lay)
 
-;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;; -----------------------------------------------------------------
 ;;
-;; 'Purification' of basic block sets:
-;; ----------------------------------
+;; Some assertion / test useful for debugging the creation of shared bbs 
+;; Notably used to check that the entries of procedures that share a bbs
+;; are the same than the entry lbls of the bbs
 
-;; This step removes unreachable basic blocks (i.e. dead code), duplicate
-;; basic blocks (i.e. common code), useless jumps and jump cascades from
-;; a basic block set.  It also orders the basic blocks so that the destination
-;; of a branch is put (if possible) right after the branch instruction.  The
-;; 'references' and 'precedents' fields of each basic block are also filled in
-;; through the process.  The first basic block of a 'purified' basic block set
-;; is always the entry point.
 (define (bb-self-jump? bb)
   (let* ((branch (bb-branch-instr bb))
          (bb-lbl (bb-lbl-num bb))
@@ -1492,19 +1486,40 @@
 (define (assert-all bbs procs blame)
   (assert-same-roots bbs procs blame)
   (assert-no-self-jump bbs procs blame))
+;;; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+;;
+;; 'Purification' of basic block sets:
+;; ----------------------------------
+
+;; This step removes unreachable basic blocks (i.e. dead code), duplicate
+;; basic blocks (i.e. common code), useless jumps and jump cascades from
+;; a basic block set.  It also orders the basic blocks so that the destination
+;; of a branch is put (if possible) right after the branch instruction.  The
+;; 'references' and 'precedents' fields of each basic block are also filled in
+;; through the process.  The first basic block of a 'purified' basic block set
+;; is always the entry point.
+
+;; Why deactivate `remove-common-code` in particular ?
+;; => because of shared bbs : if the bbv is not performed, it is the only optim
+;; that can find opportunities to fuse bb accross procedures, hence creating shared blocks
+;; => expectation : if we don't perform common-code removal nor the sbbv then the compilation 
+;; with shared bbs should be equivalent to compilation with unshared bbs
+(define common-code-removal? #t)
 
 (define (bbs-purify bbs procs purify? specialize?)
 
   (define (purify-step bbs0)
     (let* ((bbs1 (bbs-remove-jump-cascades bbs0 procs))
            (bbs2 (bbs-remove-dead-code bbs1 procs))
-           (bbs3 (bbs-remove-common-code bbs2 procs))
+           (bbs3 (if common-code-removal? 
+                     (bbs-remove-common-code bbs2 procs)
+                     bbs2))
            (bbs4 (bbs-remove-useless-jumps bbs3 procs)))
       (cons bbs2 bbs4)))
 
   (cond 
     ((and (not purify?) (not specialize?))
-      new-bbs)
+      bbs)
     
     ((not purify?)
       (let ((new-bbs (bbs-type-specialize bbs procs)))

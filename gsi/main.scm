@@ -1011,6 +1011,8 @@ usage-end
                            (ld-options string)
                            (pkg-config string)
                            (pkg-config-path string)
+                           ;; optimization options 
+                           (deactivate-common-code-removal)
                            ;; bbv options
                            (gvm-interpret) (bbv-json-trace) (bbv-merge-strategy symbol)
                            (avoid-merge-jump-cascade)

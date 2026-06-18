@@ -137,6 +137,9 @@
                      ((allow-globalized-bbs)
                       (set! allow-globalized-bbs  #t)
                       #t)
+                     ((deactivate-common-code-removal)
+                      (set! common-code-removal? #f)
+                      #t)
                      ((c dynamic exe obj link flat
                          check force keep-temp
                          o l module-ref linker-name prelude postlude
