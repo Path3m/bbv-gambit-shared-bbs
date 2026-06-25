@@ -5263,23 +5263,6 @@
                                 (display " " port)
                                 (write filename port)))
                           (newline port)))
-
-                    (let ((gvm-instr (code-gvm-instr code)))
-                      (if (eq? (gvm-instr-kind gvm-instr) 'label)
-                        (let ((proc (code-entry-lbl->proc x (label-lbl-num gvm-instr))))
-                          (when proc
-                            (newline port)
-                            (display "**** " port)
-
-                            (if allow-globalized-bbs
-                              (display "Entry " port))
-
-                            (if (proc-obj-primitive? proc)
-                                (display "#<primitive " port)
-                                (display "#<procedure " port))
-                            (write (string->canonical-symbol (proc-obj-name proc)) port)
-                            (display "> =" port)
-                            (newline port)))))
                     
                     (dump-code code)
                     (loop (cdr l) filename line))
@@ -5288,13 +5271,7 @@
                     (table-set! dumped-bbs x #t)))))
 
           (begin
-            (display "**** " port)
-            (if (proc-obj-primitive? p)
-                (display "#<primitive " port)
-                (display "#<procedure " port))
-            (write (string->canonical-symbol (proc-obj-name p)) port)
-            (display "> =" port)
-            (newline port)
+            (display-proc-entry p)
             (display "C procedure of arity " port)
             (display (c-proc-arity x) port)
             (display " and body:" port)
