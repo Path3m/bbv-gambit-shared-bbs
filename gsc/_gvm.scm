@@ -5215,12 +5215,29 @@
   (define dumped-bbs (make-table 'test: eq?))
   (define code-entry-lbl->proc (make-code-and-entry-lbl-map-to-proc procs))
 
+  (define (display-proc-entry proc)
+    (newline port)
+    (display "**** " port) 
+    (if allow-globalized-bbs
+      (display "Entry " port))
+    
+    (if (proc-obj-primitive? proc)
+        (display "#<primitive " port)
+        (display "#<procedure " port))
+    (write (string->canonical-symbol (proc-obj-name proc)) port)
+    (display "> =" port)
+    (newline port))
+
   (define (dump-proc p)
 
     (define (dump-code code)
       (let ((gvm-instr (code-gvm-instr code)))
         (if (useful-gvm-instr? gvm-instr)
             (begin
+
+              (if (eq? (gvm-instr-kind gvm-instr) 'label)
+                (let ((proc (code-entry-lbl->proc (proc-obj-code p) (label-lbl-num gvm-instr))))
+                  (if proc (display-proc-entry proc))))
 
               (if show-slots-needed?
                   (begin
@@ -5298,6 +5315,20 @@
   (define max-label-count (vector-ref gvm-interpret-ctx 1))
   (define max-branch-count (vector-ref gvm-interpret-ctx 2))
 
+  (define (make-code-to-id-map)
+    (define code-id-tbl (make-table 'test: eq?))
+    (define code-counter (make-counter 0))
+
+    (for-each
+      (lambda (p) 
+        (let ((p-code (proc-obj-code p)))
+          (if (not (table-ref code-id-tbl p-code #f)) 
+              (table-set! code-id-tbl p-code (code-counter))))) 
+      procs)
+
+    (lambda (code) (table-ref code-id-tbl code)))
+
+  (define code->index (if allow-globalized-bbs (make-code-to-id-map) #f))
   (define dd (make-dot-digraph (proc-obj-name (car procs))))
 
   (define node-entry-bgcolor dot-digraph-black)
@@ -5941,7 +5972,10 @@
       (let loop1 ((i 0) (lst rprocs))
         (if (pair? lst)
             (let* ((proc (car lst))
-                   (info (cons proc i)))
+                   (info (cons proc                 
+                               (if allow-globalized-bbs ; proc-index is either the index of the bbs if shared bbs, or the index of the procedure directly
+                                   (code->index (proc-obj-code proc))
+                                   i))))
               (table-set! bbs-tbl (proc-obj-code proc) info)
               (table-set! proc-tbl (proc-repr proc) info)
               (loop1 (+ i 1) (cdr lst)))))
@@ -5949,7 +5983,10 @@
       (let loop2 ((i 0) (lst rprocs))
         (if (pair? lst)
             (let ((proc (car lst)))
-              (dump-proc proc i)
+              (dump-proc proc 
+                (if allow-globalized-bbs ; proc-index is either the index of the bbs if shared bbs, or the index of the procedure directly
+                    (code->index (proc-obj-code proc))
+                    i))
               (loop2 (+ i 1) (cdr lst)))))
 
       (dot-digraph-write dd '("g_cfg") port))))
